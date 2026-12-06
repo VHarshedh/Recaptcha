@@ -27,6 +27,7 @@ const TEST_SUITES = [
   { name: "E2E Crypto & Scoring Suite", file: "test_e2e_crypto.js" },
   { name: "Adaptive Challenge & Step-Up Suite", file: "test_adaptive_e2e.js" },
   { name: "Security & Anti-Spoofing Regressions", file: "test_security.js" },
+  { name: "Targeted Fixes 1-5 Regressions", file: "test_fixes_regressions.js" },
 ];
 
 function testModularExports() {
@@ -55,6 +56,7 @@ function testModularExports() {
   if (typeof attestation.computeScore !== "function") throw new Error("attestation.computeScore missing");
   if (typeof attestation.AdaptiveChallenge !== "function") throw new Error("attestation.AdaptiveChallenge missing");
   if (typeof attestation.extractHeaderProfile !== "function") throw new Error("attestation.extractHeaderProfile missing");
+  if (attestation.keys.privateKey !== undefined) throw new Error("attestation.keys.privateKey must not be exposed");
 
   // Verify pow exports
   if (typeof pow.generateChallenge !== "function") throw new Error("pow.generateChallenge missing");

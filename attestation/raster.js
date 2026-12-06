@@ -10,12 +10,13 @@ function chunk(type, data) {
   size.writeUInt32BE(data.length); crc.writeUInt32BE(crc32(Buffer.concat([name,data])));
   return Buffer.concat([size,name,data,crc]);
 }
-// Rasterize the server-owned cubic glyphs. Only pixels cross the wire.
-function rasterize(spec) {
+// Rasterize one layer of the server-owned cubic glyphs. Only pixels cross the wire.
+function rasterizeLayer(spec, targetLayer) {
   const { width, height } = spec, stride = width * 3 + 1;
   const pixels = Buffer.alloc(stride * height, 245);
   for(let y=0;y<height;y++) pixels[y*stride]=0;
   for(const shape of spec.paths) {
+    if (shape.layer !== targetLayer) continue;
     const n = shape.d.match(/-?\d+(?:\.\d+)?/g).map(Number);
     const offset=spec.noise.layerOffsets[shape.layer], points=[[n[0]+offset[0],n[1]+offset[1]]];
     let x=n[0], y=n[1];
@@ -37,6 +38,11 @@ function rasterize(spec) {
   }
   const header=Buffer.alloc(13);header.writeUInt32BE(width);header.writeUInt32BE(height,4);header[8]=8;header[9]=2;
   const png=Buffer.concat([Buffer.from('89504e470d0a1a0a','hex'),chunk('IHDR',header),chunk('IDAT',zlib.deflateSync(pixels)),chunk('IEND',Buffer.alloc(0))]);
-  return { width,height,image: 'data:image/png;base64,'+png.toString('base64') };
+  return 'data:image/png;base64,'+png.toString('base64');
+}
+function rasterize(spec) {
+  const { width, height, noise } = spec;
+  const frames = [0, 1, 2].map(layer => rasterizeLayer(spec, layer));
+  return { width, height, frames, noise };
 }
 module.exports={rasterize};

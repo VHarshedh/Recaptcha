@@ -46,10 +46,9 @@ module.exports = {
   maskIP: ipMask.maskIP,
   getClientIP: ipMask.getClientIP,
 
-  // Signing keys
+  // Signing keys (public identity only; never expose privateKey via index)
   keys: {
     publicKey: keys.publicKey,
-    privateKey: keys.privateKey,
     publicKeyPem: keys.publicKeyPem,
     publicKeyDer: keys.publicKeyDer,
   },
@@ -74,4 +73,16 @@ module.exports = {
   },
 };
 
-Object.assign(module.exports, { verifyTokenAsync: require("./verifier").verifyTokenAsync, Passkeys: require("./passkeys").Passkeys, createRedisDeployment: require("./deployment").createRedisDeployment });
+module.exports.verifyTokenAsync = verifier.verifyTokenAsync;
+Object.defineProperties(module.exports, {
+  Passkeys: {
+    enumerable: true,
+    configurable: true,
+    get() { return require("./passkeys").Passkeys; },
+  },
+  createRedisDeployment: {
+    enumerable: true,
+    configurable: true,
+    get() { return require("./deployment").createRedisDeployment; },
+  },
+});

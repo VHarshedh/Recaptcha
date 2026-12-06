@@ -70,6 +70,9 @@ function generateClientECDHCode(serverPubKeyBase64, sessionId, fnName) {
   // encoding primitives at load time. Earlier scripts and a controlled client
   // can still replace these; this is not a browser-authentication boundary.
   return `
+if (typeof crypto === "undefined" || !crypto["subtle"]) {
+  throw new Error("Web Crypto requires HTTPS or localhost");
+}
 var _subtle = crypto["subtle"];
 var _clientKeyPromise;
 var _jsonStringify = JSON["stringify"];

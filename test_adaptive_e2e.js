@@ -32,7 +32,7 @@ function human() {
 }
 
 async function main() {
-  assert.deepEqual([0.1, 0.35, 0.4499, 0.45, 0.5499, 0.55, 0.6999].map(difficultyForScore), [21, 22, 22, 20, 20, 18, 18]);
+  assert.deepEqual([0.1, 0.35, 0.4499, 0.45, 0.5499, 0.55, 0.6999].map(difficultyForScore), [22, 22, 22, 20, 20, 18, 18]);
   assert(!/[01OIl]/.test(ALPHABET));
   const secret = crypto.randomBytes(32);
   const visual = generateVisual(secret, "test-id");
@@ -102,7 +102,7 @@ async function main() {
     fx = fixture(); const passive = human(); passive.kinematics.eventCounts = {};
     response = await fx.assess(passive);
     const grey = response.data;
-    assert.equal(grey.status, "step_up_visual"); assert.equal(grey.score, 0.30); assert.equal(requestedDifficulty, 21);
+    assert.equal(grey.status, "step_up_visual"); assert.equal(grey.score, 0.30); assert.equal(requestedDifficulty, 22);
     assert.equal(grey.token, undefined);
     const greyWire = fx.encrypt(submission(grey, solve(grey.pow.challenge, grey.pow.difficulty), "abc234"));
     checkToken((await post("/attest/verify-challenge", greyWire)).data);
@@ -113,13 +113,16 @@ async function main() {
     for (const answer of ["ZZZZZZ", "abc234"]) {
       rateLimiter.success("127.0.0.1");
       fx = fixture(); const low = (await fx.assess(suspicious)).data;
-      assert.equal(low.status, "step_up_visual"); assert.equal(requestedDifficulty, rateLimiter.penalty("127.0.0.1") ? 22 : 21); assert.equal(low.token, undefined);
+      assert.equal(low.status, "step_up_visual"); assert.equal(requestedDifficulty, 22); assert.equal(low.token, undefined);
       assert(!JSON.stringify(low).includes("ABC234"));
       const ct = Buffer.from(low.rendering.ct, "base64");
       const decipher = crypto.createDecipheriv("aes-256-gcm", fx.key, Buffer.from(low.rendering.iv, "base64"));
       decipher.setAuthTag(ct.subarray(-16));
       const instructions = JSON.parse(Buffer.concat([decipher.update(ct.subarray(0, -16)), decipher.final()]));
-      assert(instructions.image.startsWith("data:image/png;base64,")); assert.equal(instructions.paths, undefined);
+      assert(Array.isArray(instructions.frames) && instructions.frames.length === 3);
+      for (const frame of instructions.frames) assert(frame.startsWith("data:image/png;base64,"));
+      assert(instructions.noise && instructions.noise.fps === 60);
+      assert.equal(instructions.paths, undefined);
       const solution = solve(low.pow.challenge, low.pow.difficulty);
       const wire = fx.encrypt(submission(low, solution, answer));
       if (answer === "abc234") {
@@ -196,32 +199,39 @@ async function main() {
     // DOM simulation exercises the complete compiled visual orchestration,
     // including decrypting the server's rendering stream and drawing Path2D.
     let clock = 0;
-    let canvasDraws = 0, modalRemoved = false, focusRestored = false;
+    let canvasDraws = 0, modalRemoved = false, focusRestored = false, inputFocusCalled = false;
     const elements = [];
+    function simulateHumanModalInput() {
+      queueMicrotask(() => {
+        const shadow = elements.find(e => e.tag === "shadow");
+        const inputNode = elements.find(e => e.tag === "input");
+        const formNode = elements.find(e => e.tag === "form");
+        clock += 300;
+        shadow.events.pointerdown({ type: "pointerdown", target: inputNode, isTrusted: true });
+        for (let i = 0; i < 6; i++) {
+          shadow.events.keydown({ type: "keydown", target: inputNode, isTrusted: true, key: "a", code: "KeyA" });
+          clock += [62, 104, 71, 93, 55, 121][i];
+          shadow.events.keyup({ type: "keyup", target: inputNode, isTrusted: true, key: "a", code: "KeyA" });
+          clock += [81, 133, 74, 97, 128, 69][i];
+        }
+        formNode.events.submit({ preventDefault() {} });
+      });
+    }
     function element(tag) {
       const node = { tag, children: [], events: {}, value: "abc234",
         append(...nodes) { this.children.push(...nodes); },
-        appendChild(child) { this.children.push(child); return child; },
+        appendChild(child) {
+          this.children.push(child);
+          if (tag === "body") simulateHumanModalInput();
+          return child;
+        },
         setAttribute() {}, checkValidity() { return true; },
         addEventListener(name, fn) { this.events[name] = fn; },
         removeEventListener() {},
         attachShadow() { return element("shadow"); },
         remove() { modalRemoved = true; },
-        focus() {
-          if (tag === "input") queueMicrotask(() => {
-            const shadow = elements.find(e => e.tag === "shadow");
-            clock += 300;
-            shadow.events.pointerdown({ type: "pointerdown", target: node, isTrusted: true });
-            for (let i = 0; i < 6; i++) {
-              shadow.events.keydown({ type: "keydown", target: node, isTrusted: true, key: "a", code: "KeyA" });
-              clock += [62, 104, 71, 93, 55, 121][i];
-              shadow.events.keyup({ type: "keyup", target: node, isTrusted: true, key: "a", code: "KeyA" });
-              clock += [81, 133, 74, 97, 128, 69][i];
-            }
-            elements.find(e => e.tag === "form").events.submit({ preventDefault() {} });
-          });
-        },
-        getContext() { return { drawImage() { canvasDraws++; }, fillRect() {}, fill() {}, stroke() {}, save() {}, restore() {}, translate() {} }; },
+        focus() { if (tag === "input") inputFocusCalled = true; },
+        getContext() { return { clearRect() {}, drawImage() { canvasDraws++; }, fillRect() {}, fill() {}, stroke() {}, save() {}, restore() {}, translate() {} }; },
       };
       elements.push(node); return node;
     }
@@ -240,7 +250,7 @@ async function main() {
     visualContext.HardwareConsistency = { collect: async () => human().hardware };
     visualContext.Kinematics = { getBiometricVector: () => passive.kinematics };
     checkToken({ status: "passed", token: await visualContext.__attestation.execute("login") });
-    assert.equal(canvasDraws, 1); assert(modalRemoved); assert(focusRestored);
+    assert.equal(inputFocusCalled, false); assert(canvasDraws >= 1); assert(modalRemoved); assert(focusRestored);
     console.log("Compiled visual client decrypts and draws glyphs, submits answer and work, and cleans up modal");
 
     // Client cancellation/error cleanup on the visual path without requiring a DOM.

@@ -1,108 +1,18 @@
 /**
  * middleware.js — HTTP Middleware for Serving Polymorphic Bundles
- *
- * On every GET request to the collector endpoint, generates a fresh
- * polymorphic build and streams it with strict no-cache headers.
- *
- * Usage (standalone):
- *   node compiler/middleware.js [port]
- *
- * Usage (as middleware):
- *   const { createMiddleware } = require("./middleware");
- *   app.get("/collector.js", createMiddleware({ attestEndpoint: "/attest" }));
- *
- * The middleware also stores ECDH key pairs indexed by session ID
- * so the attestation endpoint can decrypt incoming telemetry.
  */
 
 "use strict";
 
 const { extractHeaderProfile, verifyHeaderConsistency } = require("../attestation/header_check");
-const http = require("node:http");
 const { compileAsync } = require("./compile_async");
 const { decryptTelemetry, validateEnvelope } = require("./ecdh_session");
 const { generateChallenge, verifyPoW } = require("../pow_verifier");
 const { maskIP, getClientIP } = require("../attestation/ip_mask");
-
-/* ------------------------------------------------------------------ */
-/*  ECDH session store (in-memory, keyed by session ID)                */
-/* ------------------------------------------------------------------ */
-
-class SessionStore {
-  /**
-   * @param {number} maxSize — maximum stored sessions
-   * @param {number} ttlMs  — session lifetime in ms
-   */
-  constructor(maxSize = 10_000, ttlMs = 300_000, maxPerSubnet = 15) {
-    for (const value of [maxSize, ttlMs, maxPerSubnet])
-      if (!Number.isSafeInteger(value) || value < 1) throw new TypeError("invalid session store limit");
-    this._map     = new Map();
-    this._maxSize = maxSize;
-    this._ttlMs   = ttlMs;
-    this._maxPerSubnet = maxPerSubnet;
-    this._subnets = new Map();
-  }
-  remove(id) {
-    const entry = this._map.get(id); if (!entry) return;
-    const count = this._subnets.get(entry.ipSubnet) - 1;
-    if (count) this._subnets.set(entry.ipSubnet, count); else this._subnets.delete(entry.ipSubnet);
-    this._map.delete(id);
-  }
-  prune() {
-    for (const [id, entry] of this._map) {
-      if (Date.now() - entry.createdAt < this._ttlMs) break;
-      this.remove(id);
-    }
-  }
-  canAccept(subnet) {
-    this.prune();
-    return (this._subnets.get(subnet) || 0) < this._maxPerSubnet;
-  }
-
-  /** Store a session's ECDH key pair and PoW challenge. */
-  set(sessionId, data) {
-    const entry = (data && data.keyPair) ? data : { keyPair: data };
-    const ipSubnet = entry.ipSubnet || entry.headerProfile?.clientIP || "unknown";
-    this.remove(sessionId);
-    if (!this.canAccept(ipSubnet)) return false;
-    if (this._map.size >= this._maxSize) return false;
-    this._map.set(sessionId, {
-      ...entry,
-      ipSubnet,
-      createdAt: Date.now(),
-    });
-    this._subnets.set(ipSubnet, (this._subnets.get(ipSubnet) || 0) + 1);
-    return true;
-  }
-
-  /** Retrieve and consume a session (one-time use). */
-  consume(sessionId) {
-    const entry = this._map.get(sessionId);
-    if (!entry) return null;
-    this.remove(sessionId);
-    if (Date.now() - entry.createdAt >= this._ttlMs) return null;
-    if (entry.keyPair) {
-      return Object.assign(Object.create(entry.keyPair), entry);
-    }
-    return entry;
-  }
-
-  get size() { return this._map.size; }
-}
-
-/* ------------------------------------------------------------------ */
-/*  Middleware factory                                                  */
-/* ------------------------------------------------------------------ */
+const { SessionStore } = require("./session_store");
 
 /**
- * Create an HTTP handler that serves a unique polymorphic bundle
- * on every request.
- *
- * @param {Object}  [opts]
- * @param {string}  [opts.attestEndpoint="/attest"]
- * @param {number}  [opts.deadCodeBlocks=8]
- * @param {SessionStore} [opts.sessionStore]
- * @returns {Function} (req, res, next?) => void
+ * Create an HTTP handler that serves a unique polymorphic bundle on every request.
  */
 function createMiddleware(opts = {}) {
   const {
@@ -112,9 +22,18 @@ function createMiddleware(opts = {}) {
   } = opts;
 
   async function handler(req, res, next) {
+    let reservationId = null;
     try {
-      if (!await sessionStore.canAccept(getClientIP(req))) {
-        res.writeHead(429, { "Retry-After": "60" }); return res.end("Session capacity reached");
+      const subnet = maskIP(getClientIP(req));
+      if (typeof sessionStore.reserve === "function") {
+        reservationId = await sessionStore.reserve(subnet);
+        if (!reservationId) {
+          res.writeHead(429, { "Retry-After": "60" });
+          return res.end("Session capacity reached");
+        }
+      } else if (!await sessionStore.canAccept(subnet)) {
+        res.writeHead(429, { "Retry-After": "60" });
+        return res.end("Session capacity reached");
       }
       const { challenge, issuedAt } = generateChallenge();
       const difficulty = 16;
@@ -126,18 +45,24 @@ function createMiddleware(opts = {}) {
         powDifficulty: difficulty,
       });
 
-      // Store session for later telemetry decryption and PoW verification.
       if (ecdhKeyPair) {
         const stored = await sessionStore.set(ecdhKeyPair.id, {
           keyPair: ecdhKeyPair,
           expectedVmState,
+          ipSubnet: subnet,
           headerProfile: extractHeaderProfile(req),
           pow: { challenge, difficulty, issuedAt },
-        });
-        if (!stored) { res.writeHead(429); return res.end("Session capacity reached"); }
+        }, reservationId);
+        reservationId = null;
+        if (!stored) {
+          res.writeHead(429, { "Retry-After": "60" });
+          return res.end("Session capacity reached");
+        }
+      } else if (reservationId && typeof sessionStore.release === "function") {
+        await sessionStore.release(reservationId);
+        reservationId = null;
       }
 
-      // Strict no-cache, no-store.
       res.writeHead(200, {
         "Content-Type":  "application/javascript; charset=utf-8",
         "Cache-Control": "no-store, no-cache, must-revalidate, private",
@@ -155,33 +80,25 @@ function createMiddleware(opts = {}) {
         `bytes=${stats.bytes}`
       );
     } catch (err) {
+      if (reservationId && typeof sessionStore.release === "function") {
+        try { await sessionStore.release(reservationId); } catch {}
+      }
       console.error("[compiler] compilation failed:", err);
       if (typeof next === "function") return next(err);
-      res.writeHead(err.status || 500, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ error: "compilation failed" }));
+      const headers = { "Content-Type": "application/json" };
+      if (err.retryAfter) headers["Retry-After"] = String(err.retryAfter);
+      res.writeHead(err.status || 500, headers);
+      res.end(JSON.stringify({ error: err.status === 503 ? "compiler busy" : "compilation failed" }));
     }
   }
 
-  // Expose the session store so the attestation route can decrypt.
   handler.sessionStore = sessionStore;
-
   return handler;
 }
-
-/* ------------------------------------------------------------------ */
-/*  Telemetry decryption endpoint handler                              */
-/* ------------------------------------------------------------------ */
 
 /**
  * Create a handler for POST /attest that decrypts the ECDH-encrypted
  * telemetry and forwards the plaintext to the scoring pipeline.
- *
- * Enforces mandatory ECDH encryption (rejects plaintext payloads with 403)
- * and cryptographically verifies the server-issued PoW challenge.
- *
- * @param {SessionStore} sessionStore
- * @param {Function}     onTelemetry — callback(plaintext, req, res)
- * @returns {Function}   (req, res) => void
  */
 function createDecryptHandler(sessionStore, onTelemetry, onFailure = () => {}) {
   return async function decryptHandler(req, res) {
@@ -200,12 +117,11 @@ function createDecryptHandler(sessionStore, onTelemetry, onFailure = () => {}) {
       let body;
       try {
         body = JSON.parse(Buffer.concat(chunks).toString("utf-8"));
-      } catch (parseErr) {
+      } catch {
         res.writeHead(400, { "Content-Type": "application/json" });
         return res.end(JSON.stringify({ error: "invalid JSON" }));
       }
 
-      // Mandatory ECDH — reject plaintext or missing crypto envelope
       if (!body || !body.cpk || !body.iv || !body.ct || !body.sid) {
         res.writeHead(403, { "Content-Type": "application/json" });
         return res.end(JSON.stringify({ error: "missing or invalid encrypted payload envelope" }));
@@ -222,12 +138,12 @@ function createDecryptHandler(sessionStore, onTelemetry, onFailure = () => {}) {
       const currentProfile = extractHeaderProfile(req);
       if (session.headerProfile && ["origin", "host"].some(field =>
           session.headerProfile[field] !== currentProfile[field])) {
-        await onFailure(req); res.writeHead(403, { "Content-Type": "application/json" });
+        await onFailure(req);
+        res.writeHead(403, { "Content-Type": "application/json" });
         return res.end(JSON.stringify({ error: "Session origin mismatch" }));
       }
       const plaintext = decryptTelemetry(body, keyPair.privateKey, session.expectedVmState);
 
-      // Cryptographically verify PoW challenge server-side
       const clientPoW = plaintext.pow || {};
       const expectedChallenge = session.pow?.challenge;
       const expectedDifficulty = session.pow?.difficulty || 16;
@@ -240,11 +156,10 @@ function createDecryptHandler(sessionStore, onTelemetry, onFailure = () => {}) {
           challenge: expectedChallenge,
           nonce: clientPoW.nonce,
           difficulty: expectedDifficulty,
-          issuedAt: issuedAt,
+          issuedAt,
         });
       }
 
-      // Overwrite client-reported PoW with server's verification
       if (!powVerification.valid) await onFailure(req);
       plaintext.pow = {
         serverVerified: powVerification.valid,
@@ -266,15 +181,22 @@ function createDecryptHandler(sessionStore, onTelemetry, onFailure = () => {}) {
   };
 }
 
-/* ------------------------------------------------------------------ */
-/*  Standalone server (for testing / demo)                             */
-/* ------------------------------------------------------------------ */
-
 if (require.main === module) {
-  require("../attestation/server").createServer().listen(parseInt(process.argv[2], 10) || 3200);
+  const allowInsecureDemo = process.env.ALLOW_INSECURE_DEMO === "1" && process.env.NODE_ENV !== "production";
+  if (!allowInsecureDemo) {
+    console.error(
+      "[compiler] Refusing to start without a server-side authorization policy. " +
+      "Configure createServer({ adaptive }) for production, " +
+      "or set ALLOW_INSECURE_DEMO=1 (with NODE_ENV !== 'production') for local demo mode."
+    );
+    process.exit(1);
+  }
+  const port = parseInt(process.argv[2], 10) || 3200;
+  console.warn("[compiler] Starting in ALLOW_INSECURE_DEMO=1 mode (do not expose in production)");
+  require("../attestation/server").createServer({ allowInsecureDemo: true }).listen(port, () => {
+    console.log(`[compiler] listening on :${port}`);
+  });
 }
-
-/* ------------------------------------------------------------------ */
 
 module.exports = {
   createMiddleware,

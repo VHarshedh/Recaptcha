@@ -7,13 +7,15 @@ const { extractHeaderProfile } = require("./header_check");
 const { generateChallenge, verifyPoW } = require("../pow_verifier");
 const { decryptTelemetry, deriveSessionKey, validateEnvelope } = require("../compiler/ecdh_session");
 const { generateVisual, answerHash } = require("./visual_captcha");
+const { validModalKinematics } = require("./modal_kinematics");
 
 function difficultyForScore(score) {
-  if (score < 0.35) return 21;
+  if (score < 0.35) return 22;
   if (score < 0.45) return 22;
   if (score < 0.55) return 20;
   return 18;
 }
+
 const binding = profile => JSON.stringify([profile.ua, profile.acceptLanguage, profile.secChUa,
   profile.secChUaPlatform, profile.secChUaMobile, profile.clientIP, profile.origin, profile.host]);
 const equal = (a, b) => Buffer.isBuffer(a) && Buffer.isBuffer(b) && a.length === b.length && crypto.timingSafeEqual(a, b);
@@ -29,11 +31,13 @@ function encryptRendering(instructions, session) {
 }
 
 class AdaptiveChallenge {
-  constructor(store, { secret = crypto.randomBytes(32), authorize = null, allowInsecureDemo = false, visualFactory = generateVisual,
+  constructor(store, { secret = crypto.randomBytes(32), authorize = null, authBypass = null, allowInsecureDemo = false, visualFactory = generateVisual,
     powFactory = difficulty => ({ ...generateChallenge(), difficulty }) } = {}) {
-    if ((process.env.NODE_ENV === "production" || !allowInsecureDemo) && typeof authorize !== "function")
+    if ((process.env.NODE_ENV === "production" || !allowInsecureDemo) &&
+        typeof authorize !== "function" && typeof authBypass !== "function")
       throw new Error("Production requires a server-side authorization policy independent of client telemetry");
     this.authorize = authorize;
+    this.authBypass = authBypass;
     this.store = store;
     this.secret = secret;
     this.visualFactory = visualFactory;
@@ -41,23 +45,26 @@ class AdaptiveChallenge {
   }
   async assess(telemetry, req, headerCheck, session, reputationPenalty = 0) {
     if (!telemetry || typeof telemetry.action !== "string" || !telemetry.action || telemetry.action.length > 128) throw new Error("Invalid action");
-    if (this.authorize && await this.authorize(req, telemetry.action) !== true)
+    const action = telemetry.action;
+    const ipSubnet = maskIP(getClientIP(req));
+    const profile = extractHeaderProfile(req);
+    const origin = profile.origin;
+    const host = profile.host;
+    // Independent auth bypass (e.g., already-verified passkey/session policy)
+    // is separated from telemetry-scored attestation and adaptive step-up.
+    if (this.authBypass && await this.authBypass(req, action) === true) {
+      return { status: "passed", score: 0.70,
+        ...issueToken({ score: 0.70, action, ipSubnet, origin, host }) };
+    }
+    if (this.authorize && await this.authorize(req, action) !== true)
       return { status: "failed", error: "Independent verification required" };
     const result = computeScore(telemetry, headerCheck);
     if (reputationPenalty > 0) result.score = Math.min(0.30, Math.max(0, result.score - reputationPenalty));
-    const action = typeof telemetry.action === "string" && telemetry.action ? telemetry.action : "unknown";
-    const ipSubnet = maskIP(getClientIP(req));
-    const origin = extractHeaderProfile(req).origin;
-    const host = extractHeaderProfile(req).host;
-    // A server-authenticated session/passkey policy is also the accessible path.
-    if (this.authorize) return { status: "passed", score: 0.70,
-      ...issueToken({ score: 0.70, action, ipSubnet, origin, host }) };
     if (result.score >= 0.70) return { status: "passed", ...result, ...issueToken({ score: result.score, action, ipSubnet, origin, host }) };
     const challengeId = crypto.randomBytes(16).toString("hex");
     const status = result.score < 0.35 ? "step_up_visual" : "step_up_pow";
     const pow = this.powFactory(reputationPenalty > 0 ? 22 : difficultyForScore(result.score));
     const expiresAt = Date.now() + 60_000;
-    const profile = extractHeaderProfile(req);
     const claims = { sessionId: session.sessionId, challengeId, status, action, ipSubnet, origin, host,
       binding: binding(profile), score: result.score, expiresAt, pow };
     const encoded = Buffer.from(JSON.stringify(claims)).toString("base64url");
@@ -94,25 +101,13 @@ class AdaptiveChallenge {
           !equal(answerHash(this.secret, data.answer, claims.challengeId), entry.answerHash))
         throw new Error("invalid visual answer");
     }
-    if (this.authorize && await this.authorize(req, claims.action) !== true)
+    if (this.authorize && (!this.authBypass || await this.authBypass(req, claims.action) !== true) &&
+        await this.authorize(req, claims.action) !== true)
       throw new Error("Independent verification required");
     // A step-up is a policy override, not evidence that passive telemetry improved.
     return { status: "passed", passiveScore: claims.score, score: 0.70,
       ...issueToken({ score: 0.70, action: claims.action, ipSubnet: claims.ipSubnet, origin: claims.origin, host: claims.host }) };
   }
 }
-function validModalKinematics(k) {
-  if (!k || typeof k !== "object") return false;
-  for (const field of ["untrustedCount", "trustedKeydowns", "dwellCount", "ttfkMs", "totalTypingMs", "dwellVariance", "intervalVariance",
-    "trustedPointerdowns", "trustedFocusChanges", "screenSamples", "displacementSamples", "zeroScreenDeltaRatio", "zeroMovementRatio"])
-    if (!Number.isFinite(k[field]) || k[field] < 0) return false;
-  if (k.zeroScreenDeltaRatio > 1 || k.zeroMovementRatio > 1 ||
-      (k.screenSamples >= 8 && k.zeroScreenDeltaRatio >= 0.9) ||
-      (k.displacementSamples >= 8 && k.zeroMovementRatio >= 0.9)) return false;
-  if (!(k.trustedPointerdowns >= 1 && k.pointerBeforeTyping === true) &&
-      !(k.trustedFocusChanges >= 1 && k.focusBeforeTyping === true)) return false;
-  return k.untrustedCount === 0 && Number.isSafeInteger(k.trustedKeydowns) && k.trustedKeydowns >= 6 &&
-    Number.isSafeInteger(k.dwellCount) && k.dwellCount >= 6 && k.dwellCount <= k.trustedKeydowns &&
-    k.ttfkMs >= 250 && k.totalTypingMs >= 300 && k.dwellVariance >= 4 && k.intervalVariance >= 8;
-}
+
 module.exports = { AdaptiveChallenge, difficultyForScore, validModalKinematics };

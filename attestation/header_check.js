@@ -16,6 +16,21 @@ function extractHeaderProfile(req) {
   };
 }
 
+function isClientHintsContext(profile) {
+  for (const raw of [profile?.origin, profile?.host]) {
+    if (!raw || typeof raw !== "string") continue;
+    try {
+      const parsed = new URL(raw);
+      if (parsed.protocol === "https:") return true;
+      const host = parsed.hostname.toLowerCase();
+      if (host === "localhost" || host.endsWith(".localhost") || host === "127.0.0.1" || host === "[::1]") {
+        return true;
+      }
+    } catch {}
+  }
+  return false;
+}
+
 // Consistency evidence, not browser authentication: all client claims can be forged.
 function verifyHeaderConsistency(initial, current, telemetry) {
   const anomalies = [];
@@ -35,13 +50,16 @@ function verifyHeaderConsistency(initial, current, telemetry) {
   if (!current.secFetchSite || !current.secFetchMode) note("missing_sec_fetch_headers", 0.05);
   if (!current.acceptLanguage) note("missing_accept_language", 0.05);
   const chromium = /Chrome\/\d+/.test(current.ua);
+  const strictChromiumHints = chromium && !/\b(?:Edg|OPR)\/\d+/.test(current.ua);
   const firefox = /Firefox\/\d+/.test(current.ua);
   const receiver = telemetry?.runtime?.receiverErrorText;
   const error = typeof receiver === "string" ? receiver : "";
   if (!error) note("missing_receiver_error", 0.1);
   if (chromium) {
-    if (!current.secChUa || !current.secChUaPlatform || !current.secChUaMobile)
-      note("chrome_ua_missing_client_hints", 0.25);
+    if (strictChromiumHints && isClientHintsContext(current)) {
+      if (!current.secChUa || !current.secChUaPlatform || !current.secChUaMobile)
+        note("chrome_ua_missing_client_hints", 0.25);
+    }
     if (error !== "TypeError: Illegal invocation")
       note("chrome_ua_non_v8_receiver_error", 0.8);
   }

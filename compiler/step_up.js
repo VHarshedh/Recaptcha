@@ -105,12 +105,77 @@ function openVisualChallenge(instructions, ttl) {
       "dwellVariance": variance(dwells), "intervalVariance": variance(intervals) };
   }
   var ctx = canvas["getContext"]("2d");
-  var picture = new Image();
-  picture["onload"] = function() { if (ctx) ctx["drawImage"](picture, 0, 0); };
-  picture["src"] = instructions["image"];
-  function paint() {}
+  var frameSources = Array["isArray"](instructions["frames"]) ? instructions["frames"] : (instructions["image"] ? [instructions["image"]] : []);
+  var frameImages = [], framesLoaded = [], frameIndex = 0, rafId = 0;
+  var noiseCfg = instructions["noise"] || {};
+  var fps = typeof noiseCfg["fps"] === "number" && noiseCfg["fps"] > 0 ? noiseCfg["fps"] : 60;
+  var stepMs = Math["max"](16, Math["round"](1000 / fps));
+  var particleCount = typeof noiseCfg["particles"] === "number" && noiseCfg["particles"] >= 0 ? noiseCfg["particles"] : 300;
+  var rngState = ((noiseCfg["seed"] >>> 0) || 1);
+  function nextRand() { rngState = (Math["imul"](rngState, 1664525) + 1013904223) >>> 0; return rngState / 4294967296; }
+  var particles = [];
+  var palette = Array["isArray"](instructions["palette"]) && instructions["palette"]["length"] ? instructions["palette"] : ["#334155", "#475569", "#536479"];
+  for (var pi = 0; pi < particleCount; pi++) {
+    particles["push"]({
+      "x": nextRand() * canvas["width"],
+      "y": nextRand() * canvas["height"],
+      "vx": (nextRand() - 0.5) * 2.4,
+      "vy": (nextRand() - 0.5) * 2.4,
+      "size": 1 + Math["floor"](nextRand() * 2),
+      "color": palette[Math["floor"](nextRand() * palette["length"])]
+    });
+  }
+  function drawFrame(advance) {
+    if (finished || !ctx) return;
+    var w = canvas["width"], h = canvas["height"];
+    if (typeof ctx["clearRect"] === "function") ctx["clearRect"](0, 0, w, h);
+    ctx["fillStyle"] = instructions["background"] || "#f1f5f9";
+    ctx["fillRect"](0, 0, w, h);
+    if (frameImages["length"] > 0) {
+      var activeIdx = frameIndex % frameImages["length"];
+      if (framesLoaded[activeIdx]) ctx["drawImage"](frameImages[activeIdx], 0, 0);
+      if (advance) frameIndex = (frameIndex + 1) % frameImages["length"];
+    }
+    var prevAlpha = ctx["globalAlpha"];
+    ctx["globalAlpha"] = typeof noiseCfg["opacity"] === "number" ? noiseCfg["opacity"] : 0.32;
+    for (var pj = 0; pj < particles["length"]; pj++) {
+      var pt = particles[pj];
+      pt["x"] = (pt["x"] + pt["vx"] + w) % w;
+      pt["y"] = (pt["y"] + pt["vy"] + h) % h;
+      ctx["fillStyle"] = pt["color"];
+      ctx["fillRect"](pt["x"], pt["y"], pt["size"], pt["size"]);
+    }
+    ctx["globalAlpha"] = prevAlpha === undefined ? 1 : prevAlpha;
+  }
+  for (var fi = 0; fi < frameSources["length"]; fi++) {
+    (function(idx) {
+      var img = new Image();
+      framesLoaded[idx] = false;
+      img["onload"] = function() {
+        framesLoaded[idx] = true;
+        if (idx === 0 && !finished && ctx) drawFrame(false);
+      };
+      img["src"] = frameSources[idx];
+      frameImages[idx] = img;
+    })(fi);
+  }
+  function paint() {
+    drawFrame(false);
+    if (typeof requestAnimationFrame === "function") {
+      var lastStep = performance["now"]();
+      function tick(now) {
+        if (finished) return;
+        if (now - lastStep >= stepMs) { lastStep = now; drawFrame(true); }
+        rafId = requestAnimationFrame(tick);
+      }
+      rafId = requestAnimationFrame(tick);
+    } else {
+      frameTimer = setInterval(function() { drawFrame(true); }, stepMs);
+    }
+  }
   function destroy() {
     eventTypes["forEach"](function(type) { shadow["removeEventListener"](type, track, true); });
+    if (rafId && typeof cancelAnimationFrame === "function") cancelAnimationFrame(rafId);
     clearInterval(frameTimer); clearTimeout(expiryTimer); host["remove"]();
     if (!finished && rejectAnswer) { finished = true; rejectAnswer(new Error("Challenge closed")); }
     if (previousFocus && previousFocus["focus"]) previousFocus["focus"]();
@@ -129,14 +194,22 @@ function openVisualChallenge(instructions, ttl) {
     });
     form["addEventListener"]("submit", function(event) {
       event["preventDefault"]();
-      if (!finished && form["checkValidity"]()) { finished = true; submit["disabled"] = true; submit["textContent"] = "Checking..."; resolve(input["value"]); }
+      if (!finished && form["checkValidity"]()) {
+        var submitNow = performance["now"]();
+        var heldKeys = Object["keys"](down);
+        for (var ki = 0; ki < heldKeys["length"]; ki++) {
+          var heldKey = heldKeys[ki];
+          dwells["push"](Math["max"](0, submitNow - down[heldKey]));
+          delete down[heldKey];
+          lastUp = submitNow;
+        }
+        finished = true; submit["disabled"] = true; submit["textContent"] = "Checking..."; resolve(input["value"]);
+      }
     });
     expiryTimer = setTimeout(function() { fail("Challenge expired. Please try again."); }, ttl);
   });
   try {
     paint();
-
-    input["focus"]();
   } catch (error) { answer["catch"](function() {}); destroy(); throw error; }
   return { "answer": answer, "destroy": destroy, "telemetry": telemetry };
 }

@@ -18,8 +18,7 @@ const http = require("node:http");
 const { normalizeOrigin, requestHostOrigin, requestOrigin } = require("./origin");
 const { RateLimiter } = require("./rate_limiter");
 const { AdaptiveChallenge } = require("./adaptive_challenge");
-const { verifyToken } = require("./verifier");
-const { maskIP, getClientIP } = require("./ip_mask");
+const { getClientIP } = require("./ip_mask");
 const { publicKeyPem } = require("./keys");
 const { createMiddleware, createDecryptHandler, SessionStore } = require("../compiler/middleware");
 
@@ -79,17 +78,6 @@ async function handleChallenge(req, res) {
     await rateLimiter.failure(getClientIP(req));
     return json(res, 403, { status: "failed", error: "Challenge failed or expired. Start again." });
   }
-}
-
-function handleVerify(req, res) {
-  // Quick inline verification endpoint for integration tests.
-  return readBody(req)
-    .then((raw) => {
-      const { token, action, minScore } = JSON.parse(raw.toString("utf-8"));
-      const result = verifyToken(token, { clientIP: getClientIP(req), action, minScore, origin: requestOrigin(req), host: requestHostOrigin(req) });
-      return json(res, result.valid ? 200 : 403, result);
-    })
-    .catch((err) => json(res, 400, { error: err.message }));
 }
 
 function handlePubkey(_req, res) {
@@ -154,7 +142,17 @@ const server = http.createServer(async (req, res) => {
 return server;
 }
 if (require.main === module) {
-  createServer().listen(PORT, () => console.log(`[attestation] listening on :${PORT}`));
+  const allowInsecureDemo = process.env.ALLOW_INSECURE_DEMO === "1" && process.env.NODE_ENV !== "production";
+  if (!allowInsecureDemo) {
+    console.error(
+      "[attestation] Refusing to start without a server-side authorization policy. " +
+      "Configure createRedisDeployment() / createServer({ adaptive }) for production, " +
+      "or set ALLOW_INSECURE_DEMO=1 (with NODE_ENV !== 'production') for local demo mode."
+    );
+    process.exit(1);
+  }
+  console.warn("[attestation] Starting in ALLOW_INSECURE_DEMO=1 mode (do not expose in production)");
+  createServer({ allowInsecureDemo: true }).listen(PORT, () => console.log(`[attestation] listening on :${PORT}`));
 }
 module.exports = { createServer };
 

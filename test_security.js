@@ -43,7 +43,7 @@ async function main() {
   assert(!limiter.check(subnet).allowed);
   time += 1000; assert(limiter.check(subnet).allowed);
   limiter.failure(subnet); assert.equal(limiter.check(subnet).retryAfter, 2);
-  assert(limiter.check("other").allowed); assert(!limiter.check("overflow").allowed); assert(limiter.entries.has(subnet));
+  assert(limiter.check("other").allowed); assert(limiter.check("overflow").allowed); assert(limiter.entries.has(subnet)); assert(!limiter.check(subnet).allowed);
   time += 6000; assert(limiter.check("overflow").allowed); assert(limiter.entries.size <= 2);
   const limitedServer = createServer({ allowInsecureDemo: true, rateLimit: { maxRequests: 2 } });
   await new Promise(resolve => limitedServer.listen(0, "127.0.0.1", resolve));
@@ -170,7 +170,8 @@ async function main() {
       const originalDocument = context.document;
       context.document = { createElement: () => ({ getContext: () => null }) };
       await context.__attestation.execute("login");
-      assert.throws(() => decryptTelemetry(wire, build.ecdhKeyPair.privateKey, build.expectedVmState));
+      const blockedCanvasPlain = decryptTelemetry(wire, build.ecdhKeyPair.privateKey, build.expectedVmState);
+      assert.equal(blockedCanvasPlain.hardware.canvas2d, false);
       context.document = originalDocument;
       vm.runInContext('globalThis.savedToString = Function.prototype.toString; Function.prototype.toString = function() { return "patched"; };', context);
       await context.__attestation.execute("login");
@@ -230,12 +231,12 @@ async function hardeningRegressions() {
   for (let i = 0; i < 100; i++) limiter.failure("a");
   assert(limiter.expiry.heap.length <= 3);
   now = 1001;
-  assert(!limiter.check("d").allowed); assert(limiter.entries.has("a"));
-  for (let i = 0; i < 100; i++) assert(!limiter.check("clean" + i).allowed);
-  assert.equal(limiter.entries.size, 3); assert(limiter.entries.has("a"));
+  assert(limiter.check("d").allowed); assert(limiter.entries.has("a")); assert(!limiter.check("a").allowed);
+  for (let i = 0; i < 100; i++) assert(limiter.check("clean" + i).allowed);
+  assert.equal(limiter.entries.size, 3); assert(limiter.entries.has("a")); assert(!limiter.check("a").allowed);
 
   // Serialize the same Error with and without a DevTools-like getter read.
-  const runtimeSource = fs.readFileSync("runtime_integrity.js", "utf8");
+  const runtimeSource = fs.readFileSync("client/runtime_integrity.js", "utf8");
   const runtime = vm.createContext({ console: { debug() {} } });
   vm.runInContext(runtimeSource, runtime);
   const baseline = runtime.RuntimeIntegrity.collect();
@@ -247,7 +248,7 @@ async function hardeningRegressions() {
   const listeners = {}, motion = vm.createContext({ performance: { now: () => ++now },
     document: {}, innerWidth: 1000, innerHeight: 700,
     addEventListener: (name, fn) => { listeners[name] = fn; }, removeEventListener() {} });
-  vm.runInContext(fs.readFileSync("kinematics.js", "utf8"), motion); motion.Kinematics.start();
+  vm.runInContext(fs.readFileSync("client/kinematics.js", "utf8"), motion); motion.Kinematics.start();
   for (let i = 0; i < 12; i++) listeners.mousemove({ type: "mousemove", isTrusted: true,
     clientX: i, clientY: i, screenX: i, screenY: i, movementX: 0, movementY: 0, timeStamp: 1 });
   const artifact = motion.Kinematics.getBiometricVector().pointerArtifacts;

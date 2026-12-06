@@ -23,16 +23,18 @@ async function main() {
   }
   const context = vm.createContext({ Worker, Blob, setTimeout, clearTimeout,
     URL: { createObjectURL(value) { blob = value; return "blob:test"; }, revokeObjectURL() { revoked++; } } });
-  vm.runInContext(fs.readFileSync("pow_inline.js", "utf8"), context);
+  vm.runInContext(fs.readFileSync("client/pow_inline.js", "utf8"), context);
   const challenge = generateChallenge();
   const solution = await context.solvePoW({ challenge: challenge.challenge, difficulty: 8 });
   assert(verifyPoW({ ...challenge, difficulty: 8, nonce: solution.nonce }).valid);
   const packaged = require("./pow");
   assert.equal(packaged.verifyPoW, verifyPoW);
   assert(packaged.verifyPoW({ ...challenge, difficulty: 8, nonce: solution.nonce }).valid);
-  assert.equal(packaged.WORKER_SOURCE, fs.readFileSync("pow_worker.js", "utf8"));
-  assert.equal(fs.readFileSync("pow/inline.js", "utf8"), fs.readFileSync("pow_inline.js", "utf8"));
-  assert.equal(fs.readFileSync("pow/worker.js", "utf8"), fs.readFileSync("pow_worker.js", "utf8"));
+  assert.equal(packaged.WORKER_SOURCE, fs.readFileSync("client/pow_worker.js", "utf8"));
+  assert.equal(require("./pow/inline").solvePoW, require("./client/pow_inline").solvePoW);
+  assert.equal(require("./pow_inline").solvePoW, require("./client/pow_inline").solvePoW);
+  assert.equal(require("./pow/client").solvePoW, require("./client/pow_client").solvePoW);
+  assert.equal(require("./pow_client").solvePoW, require("./client/pow_client").solvePoW);
   // Find a SHA-only nonce that explicitly fails the hardened protocol.
   let legacyNonce = 0;
   while (crypto.createHash("sha256").update(challenge.challenge + legacyNonce).digest()[0] !== 0 ||
@@ -50,11 +52,9 @@ async function main() {
     assert.equal(Buffer.from(hashing.sha256(Buffer.from(input))).toString("hex"), hashPoW(challenge.challenge, nonce, pad).toString("hex"));
   }
   const external = vm.createContext({ TextEncoder, performance, crypto: crypto.webcrypto, self: { addEventListener() {}, postMessage() {} } });
-  vm.runInContext(fs.readFileSync("pow_worker.js", "utf8"), external);
+  vm.runInContext(fs.readFileSync("client/pow_worker.js", "utf8"), external);
   const externalSolution = await external.mine(challenge.challenge, 8);
   assert(verifyPoW({ ...challenge, difficulty: 8, nonce: externalSolution.nonce }).valid);
-  for (const file of ["pow_inline.js", "pow_worker.js"])
-    assert.equal(fs.readFileSync(file, "utf8"), fs.readFileSync("client/" + file, "utf8"));
   for (const text of ["", "abc", "a".repeat(55), "b".repeat(56), "c".repeat(64), "d".repeat(1000)]) {
     assert.equal(Buffer.from(hashing.sha256(Buffer.from(text))).toString("hex"), crypto.createHash("sha256").update(text).digest("hex"));
   }

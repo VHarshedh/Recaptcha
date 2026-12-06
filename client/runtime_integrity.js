@@ -42,14 +42,26 @@
     const anomalies = [];
     let receiverErrorText = "";
     const scores = Object.create(null);
-    function note(group, weight, message) {
+    const probeGroups = {
+      native: [],
+      receiver: [],
+      collections: [],
+      "automation-stack": [],
+      "automation-globals": [],
+      stack: [],
+      format: [],
+      coverage: []
+    };
+    function note(group, weight, message, code) {
       if (!anomalies.includes(message)) anomalies.push(message);
       // Correlated findings within one family do not inflate the score.
       scores[group] = Math.max(scores[group] || 0, weight);
+      if (!probeGroups[group]) probeGroups[group] = [];
+      if (code && !probeGroups[group].includes(code)) probeGroups[group].push(code);
     }
     function safe(label, fn) {
       try { fn(); } catch (_) {
-        note('coverage', 0, label + ': probe unavailable or interrupted; result is incomplete');
+        note('coverage', 0, label + ': probe unavailable or interrupted; result is incomplete', 'probe_interrupted');
       }
     }
     function capture(fn) {
@@ -59,7 +71,7 @@
     function inspectStack(error, label) {
       const stack = error && error.stack;
       if (typeof stack !== 'string') {
-        note('stack', 0.05, label + ': stack missing or non-string (may be configured intentionally)');
+        note('stack', 0.05, label + ': stack missing or non-string (may be configured intentionally)', 'missing_stack');
         return;
       }
       // These are hints, not signatures guaranteed to be emitted by a framework.
@@ -74,21 +86,21 @@
       ];
       for (const marker of markers) {
         if (frames.some(frame => marker.test(frame)))
-          note('automation-stack', 0.3, label + ': evaluation frame matches ' + marker.source);
+          note('automation-stack', 0.3, label + ': evaluation frame matches ' + marker.source, 'automation_frame');
       }
       if (frames.some(frame => /eval at |<anonymous>/.test(frame)))
-        note('stack', 0.05, label + ': anonymous/eval wrapper (also common in legitimate code)');
+        note('stack', 0.05, label + ': anonymous/eval wrapper (also common in legitimate code)', 'eval_wrapper');
       for (const frame of frames) {
         const location = frame.match(/:(-?\d+):(-?\d+)\)?\s*$/);
         if (location && (+location[1] < 1 || +location[2] < 1))
-          note('stack', 0.1, label + ': non-positive source line or column');
+          note('stack', 0.1, label + ': non-positive source line or column', 'non_positive_location');
       }
       // Absolute line offsets cannot be validated without a known script build
       // and source map. Large offsets alone are normal in bundled applications.
     }
     function nativeFunction(fn, label) {
       if (typeof fn !== 'function') {
-        note('native', 0.65, label + ': expected callable native member');
+        note('native', 0.65, label + ': expected callable native member', 'non_callable_member');
         return;
       }
       // Calling the captured intrinsic avoids fn.toString overrides. However,
@@ -96,36 +108,36 @@
       // a '[native code]' string cannot establish native implementation purity.
       const source = apply(stringify, fn, []);
       if (!nativeShape.test(source))
-        note('native', 0.65, label + ': intrinsic toString exposes non-native source');
+        note('native', 0.65, label + ': intrinsic toString exposes non-native source', 'non_native_source');
       const direct = apply(fn.toString, fn, []);
       if (direct !== source)
-        note('native', 0.65, label + ': direct and intrinsic toString disagree');
+        note('native', 0.65, label + ': direct and intrinsic toString disagree', 'tostring_mismatch');
       if (hasOwn(fn, 'toString'))
-        note('native', 0.35, label + ': unexpected own toString override');
+        note('native', 0.35, label + ': unexpected own toString override', 'own_tostring');
       // Formatting is implementation-defined. Treat line-break differences as a
       // weak clue and compare to another native in this realm, not a fixed regex.
       const reference = apply(stringify, Object.getPrototypeOf, []);
       if (nativeShape.test(source) && /[\r\n]/.test(source) !== /[\r\n]/.test(reference))
-        note('format', 0.1, label + ': native-source line breaks differ from realm reference');
+        note('format', 0.1, label + ': native-source line breaks differ from realm reference', 'line_break_diff');
       if (proto(fn) !== functionPrototype)
-        note('native', 0.35, label + ': unexpected function prototype (possibly cross-realm)');
+        note('native', 0.35, label + ': unexpected function prototype (possibly cross-realm)', 'unexpected_proto');
       if (hasOwn(fn, 'prototype'))
-        note('native', 0.65, label + ': native method/getter has an own constructor prototype');
+        note('native', 0.65, label + ': native method/getter has an own constructor prototype', 'own_prototype');
     }
 
     safe('Function integrity', function () {
       nativeFunction(stringify, 'Function.prototype.toString');
       const d = descriptor(functionPrototype, 'toString');
       if (!d || !d.writable || !d.configurable || d.enumerable || d.value !== stringify)
-        note('native', 0.65, 'Function.prototype.toString: unexpected property descriptor');
+        note('native', 0.65, 'Function.prototype.toString: unexpected property descriptor', 'unexpected_descriptor');
       function sourceCanary() { /* runtime_integrity_source_canary */ return 17; }
       // ECMAScript source functions retain their source, including comments.
       if (!apply(stringify, sourceCanary, []).includes('/* runtime_integrity_source_canary */'))
-        note('native', 0.65, 'Function.prototype.toString: failed source-text preservation canary');
+        note('native', 0.65, 'Function.prototype.toString: failed source-text preservation canary', 'source_canary_failed');
       for (const receiver of [{}, null, 17]) {
         const result = capture(() => apply(stringify, receiver, []));
         if (!result.threw || !(result.error instanceof TypeError))
-          note('receiver', 0.65, 'Function.prototype.toString: non-callable receiver did not throw TypeError');
+          note('receiver', 0.65, 'Function.prototype.toString: non-callable receiver did not throw TypeError', 'non_callable_receiver');
         else inspectStack(result.error, 'Function.prototype.toString receiver');
       }
     });
@@ -134,39 +146,39 @@
     // assumptions must not be applied to that separate host environment.
     const nav = root.window === root && root.document ? root.navigator : undefined;
     if (!nav || !root.Navigator) {
-      note('coverage', 0, 'Navigator unavailable: browser-specific probes skipped');
+      note('coverage', 0, 'Navigator unavailable: browser-specific probes skipped', 'navigator_unavailable');
     } else {
       safe('Navigator.languages', function () {
         const d = descriptor(root.Navigator.prototype, 'languages');
         if (!d || typeof d.get !== 'function') {
-          note('coverage', 0, 'Navigator.languages: prototype getter unavailable');
+          note('coverage', 0, 'Navigator.languages: prototype getter unavailable', 'getter_unavailable');
           return;
         }
         nativeFunction(d.get, 'Navigator.languages getter');
         if (hasOwn(nav, 'languages'))
-          note('receiver', 0.55, 'Navigator.languages: own property shadows prototype getter');
+          note('receiver', 0.55, 'Navigator.languages: own property shadows prototype getter', 'shadowed_getter');
         // Web IDL getters brand-check the receiver against the platform object.
         // A plain object has no Navigator internal implementation, so must fail.
         const result = capture(() => apply(d.get, {}, []));
         if (!result.threw || !(result.error instanceof TypeError)) {
-          note('receiver', 0.65, 'Navigator.languages: incompatible receiver did not throw TypeError');
+          note('receiver', 0.65, 'Navigator.languages: incompatible receiver did not throw TypeError', 'incompatible_receiver');
         } else {
           const text = String(result.error);
           receiverErrorText = text;
           if (typeof options.expectedLanguagesError === 'string') {
             if (text !== options.expectedLanguagesError)
-              note('receiver', 0.65, 'Navigator.languages: error differs from supplied exact baseline: ' + text);
+              note('receiver', 0.65, 'Navigator.languages: error differs from supplied exact baseline: ' + text, 'baseline_mismatch');
           } else if (!/^TypeError: (?:Illegal invocation|Method get languages called on incompatible receiver(?: .*)?)$/.test(text)) {
             // Chromium/Blink commonly uses Illegal invocation. Other engines
             // and builds differ; an unfamiliar message alone is weak evidence.
-            note('format', 0.1, 'Navigator.languages: unfamiliar receiver error: ' + text);
+            note('format', 0.1, 'Navigator.languages: unfamiliar receiver error: ' + text, 'unfamiliar_receiver_error');
           }
           inspectStack(result.error, 'Navigator.languages receiver');
         }
       });
       safe('Permissions.query', function () {
         if (nav.permissions) nativeFunction(nav.permissions.query, 'Permissions.query');
-        else note('coverage', 0, 'Permissions API unavailable');
+        else note('coverage', 0, 'Permissions API unavailable', 'permissions_unavailable');
         // Do not issue a permissions query: source inspection needs no prompt.
       });
     }
@@ -181,14 +193,14 @@
 
     function collection(value, constructor, label) {
       if (!value || !constructor) {
-        note('coverage', 0, label + ': interface unavailable');
+        note('coverage', 0, label + ': interface unavailable', 'interface_unavailable');
         return [];
       }
       if (proto(value) !== constructor.prototype)
-        note('collections', 0.65, label + ': incorrect immediate prototype');
+        note('collections', 0.65, label + ': incorrect immediate prototype', 'incorrect_proto');
       const length = value.length;
       if (!Number.isInteger(length) || length < 0 || length > 1024) {
-        note('collections', 0.65, label + ': invalid or unreasonable length');
+        note('collections', 0.65, label + ': invalid or unreasonable length', 'invalid_length');
         return [];
       }
       nativeFunction(value.item, label + '.item');
@@ -198,22 +210,22 @@
         const item = value[i];
         items.push(item);
         if (!item || value.item(i) !== item)
-          note('collections', 0.65, label + ': index/item identity mismatch at ' + i);
+          note('collections', 0.65, label + ': index/item identity mismatch at ' + i, 'index_mismatch');
       }
       if (value.item(length) !== null)
-        note('collections', 0.65, label + ': out-of-range item must return null');
+        note('collections', 0.65, label + ': out-of-range item must return null', 'oob_non_null');
       // Legacy platform objects are not necessarily JS Arrays or iterable in
       // every browser. If an iterator exists, enforce its consistency and bound
       // its consumption, so an accidental infinite iterator cannot hang us.
       if (value[Symbol.iterator] !== undefined) {
         if (typeof value[Symbol.iterator] !== 'function') {
-          note('collections', 0.65, label + ': non-callable iterator');
+          note('collections', 0.65, label + ': non-callable iterator', 'non_callable_iterator');
         } else {
           const iterator = value[Symbol.iterator]();
           for (let i = 0; i <= length; i++) {
             const step = iterator.next();
             if (!step || (i === length ? !step.done : step.done || step.value !== items[i])) {
-              note('collections', 0.65, label + ': iterator differs from indexed sequence at ' + i);
+              note('collections', 0.65, label + ': iterator differs from indexed sequence at ' + i, 'iterator_mismatch');
               if (typeof iterator.return === 'function') iterator.return();
               break;
             }
@@ -230,11 +242,11 @@
       // hard-coded plugin count: browser settings/privacy modes change these.
       function named(parent, item, name, label) {
         if (typeof name !== 'string' || !name) {
-          note('collections', 0.65, label + ': missing name/type'); return;
+          note('collections', 0.65, label + ': missing name/type', 'missing_name'); return;
         }
         // Web IDL named properties need not be JavaScript accessor descriptors.
         if (parent.namedItem(name) !== item || parent[name] !== item)
-          note('collections', 0.65, label + ': named/indexed identity mismatch for ' + name);
+          note('collections', 0.65, label + ': named/indexed identity mismatch for ' + name, 'named_mismatch');
       }
       for (const plugin of plugins) {
         if (!plugin) continue;
@@ -244,24 +256,24 @@
           if (!mime) continue;
           named(plugin, mime, mime.type, 'Plugin');
           if (!root.MimeType || proto(mime) !== root.MimeType.prototype)
-            note('collections', 0.65, 'Plugin MIME entry: incorrect prototype');
+            note('collections', 0.65, 'Plugin MIME entry: incorrect prototype', 'mime_proto');
           // Modern PDF aliases may share MIME objects whose enabledPlugin is
           // the canonical PDF plugin; do not demand equality to every alias.
           if (!plugins.includes(mime.enabledPlugin))
-            note('collections', 0.65, 'Plugin MIME entry: enabledPlugin is outside PluginArray');
+            note('collections', 0.65, 'Plugin MIME entry: enabledPlugin is outside PluginArray', 'plugin_outside');
         }
       }
       for (const mime of mimes) {
         if (!mime) continue;
         named(nav.mimeTypes, mime, mime.type, 'MimeTypeArray');
         if (!root.MimeType || proto(mime) !== root.MimeType.prototype)
-          note('collections', 0.65, 'MimeTypeArray entry: incorrect prototype');
+          note('collections', 0.65, 'MimeTypeArray entry: incorrect prototype', 'mime_proto');
         if (!plugins.includes(mime.enabledPlugin) || mime.enabledPlugin.namedItem(mime.type) !== mime)
-          note('collections', 0.65, 'MimeTypeArray entry: broken enabledPlugin back-reference');
+          note('collections', 0.65, 'MimeTypeArray entry: broken enabledPlugin back-reference', 'broken_backref');
       }
       if (plugins.some(p => p && p.name === 'Chrome PDF Viewer') &&
           nav.plugins['Chrome PDF Viewer'] !== nav.plugins.namedItem('Chrome PDF Viewer'))
-        note('collections', 0.65, 'Chrome PDF Viewer: named property mismatch');
+        note('collections', 0.65, 'Chrome PDF Viewer: named property mismatch', 'pdf_named_mismatch');
     });
 
     safe('Automation globals', function () {
@@ -270,7 +282,7 @@
       for (const key of ownNames(root)) {
         if (/^cdc_[A-Za-z0-9]+_(?:Array|Promise|Symbol|Object|Proxy|JSON|Window)$/.test(key) ||
             /^(?:__playwright__binding__|__pwInitScripts|_Selenium_IDE_Recorder|__webdriver_script_fn)$/.test(key))
-          note('automation-globals', 0.3, 'Automation-associated global name: ' + key);
+          note('automation-globals', 0.3, 'Automation-associated global name: ' + key, 'automation_global');
       }
     });
     // Serialization also occurs with ordinary DevTools. Report a raw observation,
@@ -288,6 +300,7 @@
     return {
       receiverErrorText: receiverErrorText,
       serialization: serialization,
+      probeGroups: probeGroups,
       tampering_detected: penalty >= 0.5,
       anomalies,
       confidence_penalty: Math.round(penalty * 1000) / 1000

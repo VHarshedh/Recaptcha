@@ -41,4 +41,16 @@ module.exports = {
   solvePoW: pow.solvePoW,
 };
 
-Object.assign(module.exports, { verifyTokenAsync: attestation.verifyTokenAsync, Passkeys: attestation.Passkeys, createRedisDeployment: attestation.createRedisDeployment });
+module.exports.verifyTokenAsync = attestation.verifyTokenAsync;
+Object.defineProperties(module.exports, {
+  Passkeys: {
+    enumerable: true,
+    configurable: true,
+    get() { return attestation.Passkeys; },
+  },
+  createRedisDeployment: {
+    enumerable: true,
+    configurable: true,
+    get() { return attestation.createRedisDeployment; },
+  },
+});

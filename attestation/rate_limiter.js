@@ -1,6 +1,6 @@
 "use strict";
 const { ExpiryQueue } = require("./expiry_queue");
-// Bounded sliding windows. At capacity fail closed rather than evicting bans.
+// Bounded sliding windows. At capacity evict oldest clean entry in O(1) while preserving active bans.
 class RateLimiter {
   constructor({ maxRequests = 30, windowMs = 60_000, maxEntries = 10000,
     failureWindowMs = 300000, failureLimit = 8, cooldownMs = 60000,
@@ -22,15 +22,19 @@ class RateLimiter {
     let e = this.entries.get(key);
     if (!e) {
       if (this.entries.size >= this.maxEntries) {
-        for (const [id, item] of this.entries) {
-          if (item.until <= now && item.requests.every(t => t <= now - this.windowMs) && item.failures.every(t => t <= now - this.failureWindowMs)) {
-            this.entries.delete(id); this.clean.delete(id); this.expiry.delete(id);
-          }
+        if (this.clean.size > 0) {
+          const oldest = this.clean.keys().next().value;
+          this.clean.delete(oldest);
+          this.entries.delete(oldest);
+          this.expiry.delete(oldest);
         }
         if (this.entries.size >= this.maxEntries) return null;
       }
       e = { requests: [], failures: [], consecutive: 0, strikes: 0, until: 0, last: now };
       this.entries.set(key, e);
+      this.clean.set(key, true);
+    } else if (this.clean.has(key)) {
+      this.clean.delete(key);
       this.clean.set(key, true);
     }
     e.requests = e.requests.filter(t => t > now - this.windowMs);

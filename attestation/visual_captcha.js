@@ -67,9 +67,15 @@ function renderAnswer(answer) {
   for (let i = 0; i < answer.length; i++) {
     const cells = [];
     FONT[answer[i]].split("/").forEach((row,y) => [...row].forEach((pixel,x) => { if (pixel === "1") cells.push([x,y]); }));
-    cluster(cells, 35+i*45, 58+8*Math.sin(i+phase));
+    cluster(cells, 35 + i * 45 + random(-7, 7), random(30, 90));
   }
-  // Connected pseudo-glyphs use the same paired density and affine generator.
+  // Connected pseudo-glyphs use the same paired density and affine generator,
+  // distributed across the full canvas height (including the center band).
+  const decoyYBands = [30, 38, 46, 54, 64, 72, 80, 88];
+  for (let i = decoyYBands.length - 1; i > 0; i--) {
+    const j = crypto.randomInt(i + 1);
+    [decoyYBands[i], decoyYBands[j]] = [decoyYBands[j], decoyYBands[i]];
+  }
   for (let i = 0; i < 8; i++) {
     const cells = new Map(); let x = crypto.randomInt(5), y = crypto.randomInt(7);
     for (let step = 0; step < 45; step++) {
@@ -77,7 +83,9 @@ function renderAnswer(answer) {
       const axis = crypto.randomInt(2), delta = crypto.randomInt(2) ? 1 : -1;
       if (axis) x = Math.max(0,Math.min(4,x+delta)); else y = Math.max(0,Math.min(6,y+delta));
     }
-    cluster([...cells.values()], 18+(i%7)*43, i%2 ? 85 : 30);
+    const cx = Math.max(22, Math.min(288, 22 + (i % 7) * 43 + random(-7, 7)));
+    const cy = Math.max(30, Math.min(90, decoyYBands[i] + random(-4, 4)));
+    cluster([...cells.values()], cx, cy);
   }
   for (let i = paths.length - 1; i > 0; i--) {
     const j = crypto.randomInt(i + 1); [paths[i], paths[j]] = [paths[j], paths[i]];
