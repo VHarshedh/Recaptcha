@@ -16,6 +16,11 @@ const ALLOWED_DETAIL_KEYS = new Set([
   "failureCount",
   "retryAfter",
   "status",
+  "fingerprint",
+  "uniqueSubnets",
+  "count",
+  "windowMs",
+  "threshold",
 ]);
 
 function sanitizeDetails(details) {

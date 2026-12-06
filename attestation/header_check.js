@@ -63,10 +63,48 @@ function verifyHeaderConsistency(initial, current, telemetry) {
     if (error !== "TypeError: Illegal invocation")
       note("chrome_ua_non_v8_receiver_error", 0.8);
   }
+const PLATFORM_ALIASES = Object.freeze({
+  windows: "windows",
+  win32: "windows",
+  win64: "windows",
+  macos: "macos",
+  macintosh: "macos",
+  mac: "macos",
+  linux: "linux",
+  android: "android",
+  chromeos: "chromeos",
+  "chrome os": "chromeos",
+  cros: "chromeos",
+  ios: "ios",
+});
+
+function normalizePlatformName(value) {
+  if (typeof value !== "string") return "";
+  const cleaned = value.trim().replace(/^["']+|["']+$/g, "").trim().toLowerCase();
+  if (!cleaned || cleaned === "unknown") return "";
+  return Object.prototype.hasOwnProperty.call(PLATFORM_ALIASES, cleaned) ? PLATFORM_ALIASES[cleaned] : "";
+}
+
+function compatiblePlatformOS(secPlatform, platformOS) {
+  if (!platformOS || platformOS === secPlatform) return true;
+  if (secPlatform === "android" && platformOS === "linux") return true;
+  if (secPlatform === "chromeos" && platformOS === "linux") return true;
+  if (secPlatform === "ios" && platformOS === "macos") return true;
+  return false;
+}
+
   if (firefox) {
     if (current.secChUa || current.secChUaPlatform || current.secChUaMobile)
       note("firefox_ua_sent_chrome_client_hints", 0.8);
     if (/Illegal invocation/.test(error)) note("firefox_ua_with_v8_engine_error", 0.8);
+  }
+  const secPlatform = normalizePlatformName(current.secChUaPlatform);
+  if (secPlatform) {
+    const uaOS = normalizePlatformName(telemetry?.hardware?.profile?.uaOS);
+    const platOS = normalizePlatformName(telemetry?.hardware?.profile?.platformOS);
+    if ((uaOS && uaOS !== secPlatform) || !compatiblePlatformOS(secPlatform, platOS)) {
+      note("sec_ch_ua_platform_mismatch", 0.6);
+    }
   }
   return { penalty: Math.min(1, penalty), anomalies };
 }

@@ -9,6 +9,7 @@ const { decryptTelemetry, deriveSessionKey, validateEnvelope } = require("../com
 const { generateVisual, answerHash } = require("./visual_captcha");
 const { validModalKinematics } = require("./modal_kinematics");
 const { emitSecurityWarning } = require("./security_log");
+const { TelemetryMonitor } = require("./telemetry_monitor");
 
 function difficultyForScore(score) {
   if (score < 0.35) return 22;
@@ -33,7 +34,7 @@ function encryptRendering(instructions, session) {
 
 class AdaptiveChallenge {
   constructor(store, { secret = crypto.randomBytes(32), authorize = null, authBypass = null, allowInsecureDemo = false, visualFactory = generateVisual,
-    powFactory = difficulty => ({ ...generateChallenge(), difficulty }), logger = null } = {}) {
+    powFactory = difficulty => ({ ...generateChallenge(), difficulty }), logger = null, monitor = null } = {}) {
     if ((process.env.NODE_ENV === "production" || process.env.NODE_ENV === "staging" || allowInsecureDemo !== true) &&
         typeof authorize !== "function" && typeof authBypass !== "function")
       throw new Error("Production requires a server-side authorization policy independent of client telemetry");
@@ -44,6 +45,7 @@ class AdaptiveChallenge {
     this.visualFactory = visualFactory;
     this.powFactory = powFactory;
     this.logger = typeof logger === "function" ? logger : null;
+    this.monitor = monitor || new TelemetryMonitor();
   }
   async assess(telemetry, req, headerCheck, session, reputationPenalty = 0) {
     if (!telemetry || typeof telemetry.action !== "string" || !telemetry.action || telemetry.action.length > 128) throw new Error("Invalid action");
@@ -73,6 +75,17 @@ class AdaptiveChallenge {
           subnet: ipSubnet, action, rawScore, score: result.score, reputationPenalty,
         });
       }
+    }
+    const fp = this.monitor.recordFingerprint(telemetry, ipSubnet);
+    if (fp.repeated) {
+      emitSecurityWarning(this.logger, "repeated_telemetry_fingerprint", {
+        subnet: ipSubnet,
+        fingerprint: fp.digest,
+        uniqueSubnets: fp.uniqueSubnets,
+        count: fp.count,
+        windowMs: this.monitor.windowMs,
+      });
+      result.score = Math.min(result.score, 0.65, Math.max(0, result.score - 0.25));
     }
     if (result.score >= 0.70) return { status: "passed", ...(isDemo ? { demo: true } : {}), ...result, ...issueToken({ demo: isDemo, score: result.score, action, ipSubnet, origin, host }) };
     const challengeId = crypto.randomBytes(16).toString("hex");

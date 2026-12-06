@@ -21,16 +21,37 @@ const { AdaptiveChallenge } = require("./adaptive_challenge");
 const { maskIP, getClientIP } = require("./ip_mask");
 const { publicKeyPem } = require("./keys");
 const { emitSecurityWarning } = require("./security_log");
+const { TelemetryMonitor } = require("./telemetry_monitor");
 const { createMiddleware, createDecryptHandler, SessionStore } = require("../compiler/middleware");
 
 const PORT = parseInt(process.argv[2], 10) || 3100;
 const rateKey = (req) => maskIP(getClientIP(req));
 
-function createServer({ sessionStore = new SessionStore(), allowInsecureDemo = false, logger = null, adaptive = new AdaptiveChallenge(new SessionStore(10_000, 60_000), { allowInsecureDemo, logger }), allowedOrigins = process.env.ALLOWED_ORIGINS ? process.env.ALLOWED_ORIGINS.split(",").map(s => s.trim()) : [], rateLimit = {}, rateLimiter = new RateLimiter(rateLimit), passkeys = null } = {}) {
+function parsePositiveIntEnv(name, fallback) {
+  const raw = process.env[name];
+  if (raw === undefined || raw === "") return fallback;
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+function createServer({ sessionStore = new SessionStore(), allowInsecureDemo = false, logger = null, tokenIssuanceAlertPerMinute = parsePositiveIntEnv("ATTESTATION_ISSUANCE_ALERT_PER_MIN", 100), monitor = new TelemetryMonitor({ issuanceLimitPerMinute: tokenIssuanceAlertPerMinute }), adaptive = new AdaptiveChallenge(new SessionStore(10_000, 60_000), { allowInsecureDemo, logger, monitor }), allowedOrigins = process.env.ALLOWED_ORIGINS ? process.env.ALLOWED_ORIGINS.split(",").map(s => s.trim()) : [], rateLimit = {}, rateLimiter = new RateLimiter(rateLimit), passkeys = null } = {}) {
 if (process.env.NODE_ENV === "production" && process.env.ATTESTATION_STATE_MODE !== "single-process" && !(sessionStore.distributed && adaptive.store.distributed && rateLimiter.distributed))
   throw new Error("Local state requires ATTESTATION_STATE_MODE=single-process; clustered deployment is unsupported");
 const origins = new Set(allowedOrigins.map(value => { const origin = normalizeOrigin(value); if (!origin) throw new Error("invalid allowed origin"); return origin; }));
 const collectorMiddleware = createMiddleware({ attestEndpoint: "/attest", sessionStore });
+
+function noteTokenIssuance(result, req) {
+  if (!result || (result.status !== "passed" && typeof result.token !== "string")) return;
+  const stats = monitor.recordIssuance();
+  if (stats.burst) {
+    emitSecurityWarning(logger, "token_issuance_burst", {
+      subnet: rateKey(req),
+      count: stats.count,
+      threshold: stats.threshold,
+      windowMs: stats.windowMs,
+    });
+  }
+}
 
 /* ------------------------------------------------------------------ */
 /*  Safe IP extraction (Vuln 5 fix)                                    */
@@ -94,6 +115,7 @@ const handleAttest = createDecryptHandler(sessionStore, async (telemetry, req, r
   const key = rateKey(req);
   const result = await adaptive.assess(telemetry, req, headerCheck, session, await rateLimiter.penalty(key));
   if (result.status === "passed") await rateLimiter.success(key);
+  noteTokenIssuance(result, req);
   return json(res, 200, result);
 }, async (req) => {
   const key = rateKey(req);
@@ -108,6 +130,7 @@ async function handleChallenge(req, res) {
     const body = JSON.parse((await readBody(req)).toString("utf8"));
     const result = await adaptive.verify(body, req);
     await rateLimiter.success(key);
+    noteTokenIssuance(result, req);
     return json(res, 200, result);
   } catch (err) {
     await rateLimiter.failure(key);
@@ -175,7 +198,11 @@ const server = http.createServer(async (req, res) => {
   }
 
     if (passkeys && url?.startsWith("/passkeys/") && req.method === "POST") {
-      try { return json(res,200,await passkeys.handle(url.slice(10),JSON.parse((await readBody(req)).toString("utf8")),req)); }
+      try {
+        const pkOut = await passkeys.handle(url.slice(10), JSON.parse((await readBody(req)).toString("utf8")), req);
+        noteTokenIssuance(pkOut, req);
+        return json(res, 200, pkOut);
+      }
       catch (err) {
         await rateLimiter.failure(rateKey(req));
         if (res.writableEnded) return;

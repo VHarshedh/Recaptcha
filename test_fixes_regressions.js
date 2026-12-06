@@ -28,6 +28,11 @@ const {
   testP2DeploymentReconnectAndErrorLogging,
   testP2DocsAndPackagingHygiene,
 } = require("./tests/p2_hardening");
+const {
+  testP3ProductionBoundaryRejectsAdaptedPayload,
+  testP3TimelinePlatformAndStubFonts,
+  testP3RepeatedFingerprintAndIssuanceBurst,
+} = require("./tests/p3_adapted_regressions");
 
 async function main() {
   await testFix1ModalUxAndMonotonicity();
@@ -50,7 +55,10 @@ async function main() {
   await testP2RedisClusterTagsAndReservations();
   await testP2DeploymentReconnectAndErrorLogging();
   testP2DocsAndPackagingHygiene();
-  console.log("All targeted regression checks for Fixes 1-5, Pass 2, P0, P1, and P2 hardening passed");
+  await testP3ProductionBoundaryRejectsAdaptedPayload();
+  testP3TimelinePlatformAndStubFonts();
+  await testP3RepeatedFingerprintAndIssuanceBurst();
+  console.log("All targeted regression checks for Fixes 1-5, Pass 2, and P0-P3 hardening passed");
 }
 
 main().catch((err) => {

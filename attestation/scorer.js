@@ -44,17 +44,37 @@ function estimateTypingSpanMs(kinematics) {
   return maxSpan;
 }
 
+function hasContradictoryKinematicsCounts(kinematics) {
+  if (!kinematics || typeof kinematics !== "object") return false;
+  const counts = kinematics.eventCounts;
+  const typing = kinematics.typing;
+  if (!counts || typeof counts !== "object" || !typing || typeof typing !== "object") return false;
+  const keydown = Number.isSafeInteger(counts.keydown) && counts.keydown > 0 ? counts.keydown : 0;
+  const keyup = Number.isSafeInteger(counts.keyup) && counts.keyup > 0 ? counts.keyup : 0;
+  const maxKeyEvents = Math.max(keydown, keyup);
+  if (maxKeyEvents === 0) return false;
+  for (const field of ["dwell", "interval", "flight"]) {
+    const c = typing[field]?.milliseconds?.count;
+    if (Number.isSafeInteger(c) && c > maxKeyEvents) return true;
+  }
+  return false;
+}
+
 function analyzeTimeline(payload, sessionAgeMs) {
   if (!Number.isFinite(sessionAgeMs) || sessionAgeMs < 0) return null;
   const totalInteractions = countInteractions(payload.kinematics?.eventCounts);
   const powDurationMs = Number.isFinite(payload.pow?.durationMs) && payload.pow.durationMs >= 0
     ? payload.pow.durationMs : 0;
   const typingSpanMs = estimateTypingSpanMs(payload.kinematics);
+  const slackMs = 50;
   const reasons = [];
   if (sessionAgeMs < 100 && totalInteractions > 50) reasons.push("burst_gt_50_under_100ms");
+  if (sessionAgeMs < 200 && totalInteractions >= 10) reasons.push("burst_gte_10_under_200ms");
   if (sessionAgeMs < 250 && totalInteractions >= 20) reasons.push("burst_gte_20_under_250ms");
-  if (powDurationMs > sessionAgeMs + 500) reasons.push("pow_duration_exceeds_session_age");
-  if (typingSpanMs > sessionAgeMs + 500) reasons.push("typing_duration_exceeds_session_age");
+  if (powDurationMs > sessionAgeMs + slackMs) reasons.push("pow_duration_exceeds_session_age");
+  if (typingSpanMs > 0 && (typingSpanMs > sessionAgeMs + slackMs || sessionAgeMs < typingSpanMs - slackMs)) {
+    reasons.push("typing_duration_exceeds_session_age");
+  }
   return { sessionAgeMs, totalInteractions, powDurationMs, typingSpanMs, reasons };
 }
 
@@ -149,6 +169,28 @@ function computeScore(payload, headerCheck, context = {}) {
     }
   }
 
+  const hwFlagReasons = hwAnalysis.reasons.filter((r) =>
+    ["fonts_ok_empty_measurements", "fonts_ok_invalid_measurements", "webgl_ok_missing_renderer", "audio_ok_missing_metrics", "missing_hardware_probe"].includes(r)
+  );
+  if (hwFlagReasons.length > 0 && score > 0.30) {
+    score = 0.30;
+    clamped = true;
+    clampReason = clampReason || "incomplete or fabricated hardware probe measurements";
+  } else if (hwFlagReasons.length > 0) {
+    clamped = true;
+    clampReason = clampReason || "incomplete or fabricated hardware probe measurements";
+  }
+
+  const contradictoryKinematics = hasContradictoryKinematicsCounts(payload.kinematics);
+  if (contradictoryKinematics && score > 0.30) {
+    score = 0.30;
+    clamped = true;
+    clampReason = clampReason || "kinematics typing count exceeds keydown events";
+  } else if (contradictoryKinematics) {
+    clamped = true;
+    clampReason = clampReason || "kinematics typing count exceeds keydown events";
+  }
+
   score = round4(clamp01(score));
 
   const logger = context && typeof context === "object" ? context.logger : undefined;
@@ -160,12 +202,14 @@ function computeScore(payload, headerCheck, context = {}) {
       subnet, action, reason: "empty_or_incomplete_probe_groups", score,
     }));
   }
-  const hwFlagReasons = hwAnalysis.reasons.filter((r) =>
-    ["fonts_ok_empty_measurements", "webgl_ok_missing_renderer", "missing_hardware_probe"].includes(r)
-  );
   if (hwFlagReasons.length > 0) {
     securityEvents.push(emitSecurityWarning(logger, "incomplete_hardware_evidence", {
       subnet, action, reasons: hwFlagReasons, score,
+    }));
+  }
+  if (contradictoryKinematics) {
+    securityEvents.push(emitSecurityWarning(logger, "inconsistent_kinematics_counts", {
+      subnet, action, reason: "typing_count_exceeds_keydown_events", score,
     }));
   }
   if (timeline && timeline.reasons.length > 0) {

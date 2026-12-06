@@ -4,6 +4,31 @@ const { clamp01 } = require("./utils");
 
 const NON_EMPTY_STR = (v) => typeof v === "string" && v.trim().length > 0;
 
+function hasFiniteFontMetrics(m) {
+  return m && typeof m === "object" && Number.isFinite(m.width) && Number.isFinite(m.inkWidth);
+}
+
+function hasValidAudioMetrics(audio) {
+  return audio && typeof audio === "object" &&
+    Number.isSafeInteger(audio.sampleCount) && audio.sampleCount > 0 &&
+    Number.isFinite(audio.rms) && audio.rms >= 0 &&
+    typeof audio.sumFloat64Hex === "string" && /^[0-9a-f]{16}$/i.test(audio.sumFloat64Hex);
+}
+
+function hasValidFontSample(sample) {
+  if (!sample || typeof sample !== "object") return false;
+  if (hasFiniteFontMetrics(sample.baseline) && hasFiniteFontMetrics(sample.target)) return true;
+  return hasFiniteFontMetrics(sample);
+}
+
+function hasValidFontMeasurements(measurements) {
+  if (!Array.isArray(measurements) || measurements.length === 0) return false;
+  return measurements.some((entry) =>
+    entry && typeof entry === "object" && NON_EMPTY_STR(entry.family) &&
+    Array.isArray(entry.samples) && entry.samples.some(hasValidFontSample)
+  );
+}
+
 /**
  * Inspect hardware probe completeness and consistency without reading
  * or trusting client-claimed confidence scores.
@@ -49,6 +74,9 @@ function analyzeHardwareEvidence(hw) {
     } else if (hw.audio.status !== "ok") {
       penalty += 0.15;
       reasons.push("audio_not_ok");
+    } else if (!hasValidAudioMetrics(hw.audio)) {
+      penalty += 0.25;
+      reasons.push("audio_ok_missing_metrics");
     }
   } else if (fullCollectorSchema) {
     penalty += 0.15;
@@ -64,6 +92,9 @@ function analyzeHardwareEvidence(hw) {
     if (hw.fonts.status === "ok" && measures.length === 0) {
       penalty += 0.30;
       reasons.push("fonts_ok_empty_measurements");
+    } else if (hw.fonts.status === "ok" && !hasValidFontMeasurements(measures)) {
+      penalty += 0.30;
+      reasons.push("fonts_ok_invalid_measurements");
     } else if (hw.fonts.status !== "ok") {
       penalty += 0.15;
       reasons.push("fonts_not_ok");

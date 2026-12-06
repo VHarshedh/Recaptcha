@@ -92,7 +92,7 @@ async function testP1ProbeCoverageAndHardwareValidation() {
     version: 1,
     profile: { hardwareConcurrency: 8 },
     webgl: { status: "ok", vendor: "Google", renderer: "ANGLE" },
-    audio: { status: "ok" },
+    audio: { status: "ok", sampleCount: 500, rms: 0.25, sumFloat64Hex: "3ff0000000000000" },
     fonts: { status: "ok", measurements: [] },
   });
   assert(emptyFontsScore <= 0.70, `expected empty fonts measurements penalty, got ${emptyFontsScore}`);
@@ -101,8 +101,8 @@ async function testP1ProbeCoverageAndHardwareValidation() {
     version: 1,
     profile: { hardwareConcurrency: 8 },
     webgl: { status: "ok", vendor: "", renderer: "" },
-    audio: { status: "ok" },
-    fonts: { status: "ok", measurements: [{ family: "system-ui" }] },
+    audio: { status: "ok", sampleCount: 500, rms: 0.25, sumFloat64Hex: "3ff0000000000000" },
+    fonts: { status: "ok", measurements: [{ family: "system-ui", samples: [{ width: 100, inkWidth: 98 }] }] },
   });
   assert(emptyWebglScore <= 0.75, `expected empty webgl vendor/renderer penalty, got ${emptyWebglScore}`);
 
@@ -110,8 +110,8 @@ async function testP1ProbeCoverageAndHardwareValidation() {
     version: 1,
     profile: { hardwareConcurrency: 8 },
     webgl: { status: "ok", vendor: "Google", renderer: "ANGLE" },
-    audio: { status: "ok" },
-    fonts: { status: "ok", measurements: [{ family: "system-ui" }] },
+    audio: { status: "ok", sampleCount: 500, rms: 0.25, sumFloat64Hex: "3ff0000000000000" },
+    fonts: { status: "ok", measurements: [{ family: "system-ui", samples: [{ width: 100, inkWidth: 98 }] }] },
   });
   assert.equal(validFullHw, 1.0);
 }
@@ -195,8 +195,8 @@ async function testP1WallClockTimelineAndSimForgedProfile() {
       version: 1,
       profile: { hardwareConcurrency: 8 },
       webgl: { status: "ok", vendor: "Google", renderer: "ANGLE" },
-      audio: { status: "ok" },
-      fonts: { status: "ok", measurements: [{ family: "system-ui" }] },
+      audio: { status: "ok", sampleCount: 500, rms: 0.25, sumFloat64Hex: "3ff0000000000000" },
+      fonts: { status: "ok", measurements: [{ family: "system-ui", samples: [{ width: 100, inkWidth: 98 }] }] },
     },
     kinematics: {
       eventCounts: { mousemove: 12 },
