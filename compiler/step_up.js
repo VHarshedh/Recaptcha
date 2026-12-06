@@ -47,16 +47,23 @@ function openVisualChallenge(instructions, ttl) {
   var frameTimer, expiryTimer, rejectAnswer, finished = false;
   var openedAt = performance["now"](), firstKey = null, lastKey = null, lastUp = null;
   var down = {}, dwells = [], intervals = [], trustedKeydowns = 0, untrustedCount = 0, pointerCount = 0;
+  var pendingImeDowns = [], imeFallbackCount = 0, lastPrintableDown = -Infinity, lastInputLen = 0, sawFallbackBeforeInput = false;
   var screenSamples = 0, displacementSamples = 0, zeroScreen = 0, zeroMovement = 0, previousMove = null;
   var timestampSamples = 0, duplicateTimestamps = 0;
   var trustedPointerdowns = 0, trustedFocusChanges = 0, pointerBeforeTyping = false, focusBeforeTyping = false, focusIntent = -Infinity;
+  function recordImeChar(ts) {
+    if (pendingImeDowns["length"]) pendingImeDowns["shift"]();
+    if (firstKey === null) firstKey = ts;
+    if (lastKey !== null) intervals["push"](ts - lastKey);
+    lastKey = ts; lastUp = ts; trustedKeydowns++; imeFallbackCount++;
+  }
   function track(event) {
     if (finished) return;
     if (!event["isTrusted"]) { untrustedCount++; return; }
     var now = performance["now"](), type = event["type"], key = event["code"] || event["key"];
     if (type === "keydown" && event["key"] === "Tab") focusIntent = now;
-    if (type === "pointerdown") {
-      trustedPointerdowns++; focusIntent = now;
+    if (type === "pointerdown" || type === "touchstart") {
+      trustedPointerdowns++; focusIntent = now; pointerCount++;
       if (event["target"] === input && firstKey === null) pointerBeforeTyping = true;
     }
     if (type === "focusin" && event["target"] === input && now - focusIntent < 1000) {
@@ -77,15 +84,46 @@ function openVisualChallenge(instructions, ttl) {
       }
       previousMove = [event["clientX"], event["clientY"], event["timeStamp"]];
     }
-    if (type === "keydown" && event["target"] === input && !event["repeat"] && event["key"]["length"] === 1) {
-      if (firstKey === null) firstKey = now;
-      if (lastKey !== null) intervals["push"](now - lastKey);
-      lastKey = now; trustedKeydowns++; down[key] = now;
-    } else if (type === "keyup" && Object["prototype"]["hasOwnProperty"]["call"](down, key)) {
-      dwells["push"](now - down[key]); delete down[key]; lastUp = now;
-    } else if (type === "pointermove" || type === "mousemove" || type === "pointerdown") pointerCount++;
+    var hasModifier = !!(event["ctrlKey"] || event["metaKey"] || event["altKey"]);
+    if (type === "keydown" && event["target"] === input && !event["repeat"]) {
+      if (!hasModifier && typeof event["key"] === "string" && event["key"]["length"] === 1) {
+        if (firstKey === null) firstKey = now;
+        if (lastKey !== null) intervals["push"](now - lastKey);
+        lastKey = now; lastPrintableDown = now; trustedKeydowns++; down[key] = now;
+      } else if (event["key"] === "Unidentified" || event["key"] === "Process") {
+        if (pendingImeDowns["length"] >= 16) pendingImeDowns["shift"]();
+        pendingImeDowns["push"](now);
+      }
+    } else if (type === "keyup") {
+      if (Object["prototype"]["hasOwnProperty"]["call"](down, key)) {
+        dwells["push"](now - down[key]); delete down[key]; lastUp = now;
+      } else if (event["target"] === input && (event["key"] === "Unidentified" || event["key"] === "Process")) {
+        lastUp = now;
+      }
+    } else if (type === "beforeinput" && event["target"] === input) {
+      var inputType = event["inputType"] || "", data = event["data"];
+      if ((inputType === "insertText" || inputType === "insertCompositionText" || inputType === "") &&
+          typeof data === "string" && data["length"] === 1) {
+        if (now - lastPrintableDown < 100) {
+          lastPrintableDown = -Infinity;
+        } else {
+          sawFallbackBeforeInput = true;
+          recordImeChar(now);
+        }
+      }
+    } else if (type === "input" && event["target"] === input) {
+      var curLen = typeof input["value"] === "string" ? input["value"]["length"] : 0;
+      if (sawFallbackBeforeInput) {
+        sawFallbackBeforeInput = false;
+      } else if (now - lastPrintableDown < 100) {
+        lastPrintableDown = -Infinity;
+      } else if (curLen - lastInputLen === 1 && pendingImeDowns["length"] > 0) {
+        recordImeChar(now);
+      }
+      lastInputLen = curLen;
+    } else if (type === "pointermove" || type === "mousemove") pointerCount++;
   }
-  var eventTypes = ["keydown", "keyup", typeof window["PointerEvent"] === "function" ? "pointermove" : "mousemove", "pointerdown", "focusin"];
+  var eventTypes = ["keydown", "keyup", "beforeinput", "input", typeof window["PointerEvent"] === "function" ? "pointermove" : "mousemove", "pointerdown", "touchstart", "focusin"];
   eventTypes["forEach"](function(type) { shadow["addEventListener"](type, track, true); });
   function variance(values) {
     if (values["length"] < 2) return 0;
@@ -93,7 +131,7 @@ function openVisualChallenge(instructions, ttl) {
     return values["reduce"](function(a, b) { return a + (b - mean) * (b - mean); }, 0) / values["length"];
   }
   function telemetry() {
-    return { "untrustedCount": untrustedCount, "trustedKeydowns": trustedKeydowns, "pointerCount": pointerCount,
+    return { "untrustedCount": untrustedCount, "trustedKeydowns": trustedKeydowns, "imeFallbackCount": imeFallbackCount, "pointerCount": pointerCount,
       "trustedPointerdowns": trustedPointerdowns, "trustedFocusChanges": trustedFocusChanges,
       "pointerBeforeTyping": pointerBeforeTyping, "focusBeforeTyping": focusBeforeTyping,
       "screenSamples": screenSamples, "displacementSamples": displacementSamples,

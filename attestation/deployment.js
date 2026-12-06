@@ -1,10 +1,12 @@
 "use strict";
-async function createRedisDeployment({url=process.env.REDIS_URL,encryptionKey,challengeSecret,rpID,origin,allowedOrigins=[],authorize=null,authBypass=null}={}) {
+const { emitSecurityWarning } = require("./security_log");
+
+async function createRedisDeployment({url=process.env.REDIS_URL,encryptionKey,challengeSecret,rpID,origin,allowedOrigins=[],authorize=null,authBypass=null,logger=null}={}) {
   if (!url || !Buffer.isBuffer(challengeSecret) || challengeSecret.length!==32) throw new Error("Redis URL and shared 32-byte challenge secret required");
   if (!Buffer.isBuffer(encryptionKey) || encryptionKey.length !== 32 || require("./origin").normalizeOrigin(origin) !== origin || !origin || new URL(origin).hostname !== rpID) throw new Error("Invalid deployment configuration");
   const {createClient}=require("redis");
-  const client=createClient({url,disableOfflineQueue:true,socket:{connectTimeout:5000,reconnectStrategy:false}});
-  client.on("error",()=>{});
+  const client=createClient({url,disableOfflineQueue:true,socket:{connectTimeout:5000,reconnectStrategy:(retries)=>Math.min((retries+1)*100,3000)}});
+  client.on("error",(err)=>{emitSecurityWarning(logger,"redis_client_error",{reason:err?.code||err?.message||"redis_error"});});
   try {
   await client.connect();
   const policy=await client.configGet("maxmemory-policy");
@@ -15,11 +17,12 @@ async function createRedisDeployment({url=process.env.REDIS_URL,encryptionKey,ch
   const passkeys=new Passkeys({store:state,rpID,origin});
   const sessions=new RedisSessions(state);
   const adaptiveOpts={secret:challengeSecret};
+  if (typeof logger==="function") adaptiveOpts.logger=logger;
   if (typeof authorize==="function") adaptiveOpts.authorize=authorize;
   if (typeof authBypass==="function") adaptiveOpts.authBypass=authBypass;
   if (typeof adaptiveOpts.authorize!=="function" && typeof adaptiveOpts.authBypass!=="function") adaptiveOpts.authorize=()=>false;
   const adaptive=new AdaptiveChallenge(new RedisSessions(state,{namespace:"challenges",ttl:60000}),adaptiveOpts);
-  const server=require("./server").createServer({sessionStore:sessions,adaptive,rateLimiter:new RedisRateLimiter(state),passkeys,allowedOrigins});
+  const server=require("./server").createServer({sessionStore:sessions,adaptive,rateLimiter:new RedisRateLimiter(state),passkeys,allowedOrigins,logger});
   return {server,passkeys,nonceStore:state,close:async()=>{await new Promise(resolve=>server.close(resolve));await client.quit();}};
   } catch (error) { if (client.isOpen) client.destroy(); throw error; }
 }

@@ -7,7 +7,9 @@ class RedisState {
     if (!Buffer.isBuffer(encryptionKey) || encryptionKey.length !== 32) throw new Error("32-byte state encryption key required");
     this.client=client; this.prefix=prefix; this.key=encryptionKey;
   }
+  hashTag(scope) { return crypto.createHash("sha256").update(String(scope)).digest("hex").slice(0, 16); }
   name(key) { return this.prefix + crypto.createHash("sha256").update(key).digest("hex"); }
+  taggedName(scope, key) { return `${this.prefix}{${this.hashTag(scope)}}:${crypto.createHash("sha256").update(key).digest("hex")}`; }
   seal(value, name) {
     if (typeof name !== "string" || !name) throw new Error("State record name required");
     const iv=crypto.randomBytes(12), cipher=crypto.createCipheriv("aes-256-gcm",this.key,iv);

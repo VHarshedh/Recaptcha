@@ -62,25 +62,31 @@ class RedisRateLimiter {
     Object.assign(this, { state, maxRequests, windowMs, failureWindowMs, failureLimit, cooldownMs, maxCooldownMs });
     this.distributed = true;
   }
+  key(subkey, ip) {
+    const raw = `rate:${subkey}:${ip}`;
+    return typeof this.state.taggedName === "function"
+      ? this.state.taggedName(ip, raw)
+      : this.state.name(raw);
+  }
   async check(ip) {
-    const winKey = this.state.name("rate:win:" + ip), banKey = this.state.name("rate:ban:" + ip), seqKey = this.state.name("rate:seq:" + ip);
+    const winKey = this.key("win", ip), banKey = this.key("ban", ip), seqKey = this.key("seq", ip);
     const result = await this.state.client.eval(CHECK_LUA, { keys: [winKey, banKey, seqKey], arguments: [String(this.maxRequests), String(this.windowMs)] });
     return result[0] === 1 ? { allowed: true } : { allowed: false, retryAfter: Math.max(1, Number(result[1]) || 1) };
   }
   async failure(ip) {
-    const failKey = this.state.name("rate:fail:" + ip), consecKey = this.state.name("rate:consec:" + ip),
-      strikesKey = this.state.name("rate:strikes:" + ip), banKey = this.state.name("rate:ban:" + ip), fseqKey = this.state.name("rate:fseq:" + ip);
+    const failKey = this.key("fail", ip), consecKey = this.key("consec", ip),
+      strikesKey = this.key("strikes", ip), banKey = this.key("ban", ip), fseqKey = this.key("fseq", ip);
     await this.state.client.eval(FAILURE_LUA, {
       keys: [failKey, consecKey, strikesKey, banKey, fseqKey],
       arguments: [String(this.failureWindowMs), String(this.failureLimit), String(this.cooldownMs), String(this.maxCooldownMs)],
     });
   }
   async penalty(ip) {
-    const consec = Number(await this.state.client.get(this.state.name("rate:consec:" + ip)) || 0);
+    const consec = Number(await this.state.client.get(this.key("consec", ip)) || 0);
     return consec >= 3 ? 0.5 : 0;
   }
   async success(ip) {
-    await this.state.client.del(this.state.name("rate:consec:" + ip));
+    await this.state.client.del(this.key("consec", ip));
   }
 }
 

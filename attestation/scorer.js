@@ -8,11 +8,12 @@
 "use strict";
 
 const { clamp01, round4, countInteractions } = require("./scoring/utils");
-const { computeRuntimePenalty, scoreRuntime } = require("./scoring/runtime");
-const { scoreHardware } = require("./scoring/hardware");
+const { computeRuntimePenalty, scoreRuntime, hasIncompleteProbeCoverage } = require("./scoring/runtime");
+const { scoreHardware, analyzeHardwareEvidence } = require("./scoring/hardware");
 const { scoreKinematics } = require("./scoring/kinematics");
 const { scorePoW } = require("./scoring/pow");
 const { validTelemetry } = require("./scoring/validation");
+const { emitSecurityWarning } = require("./security_log");
 
 const WEIGHTS = Object.freeze({
   runtime:    0.30,
@@ -26,19 +27,52 @@ if (Math.abs(SUM - 1.0) > 1e-9) {
   throw new Error(`BUG: weights sum to ${SUM}, expected 1.0`);
 }
 
+function estimateTypingSpanMs(kinematics) {
+  let maxSpan = 0;
+  if (Number.isFinite(kinematics?.totalTypingMs) && kinematics.totalTypingMs >= 0) {
+    maxSpan = Math.max(maxSpan, kinematics.totalTypingMs);
+  }
+  const typing = kinematics?.typing;
+  if (typing && typeof typing === "object") {
+    for (const metric of [typing.interval, typing.dwell]) {
+      const ms = metric?.milliseconds;
+      if (ms && Number.isFinite(ms.count) && ms.count > 0 && Number.isFinite(ms.mean) && ms.mean >= 0) {
+        maxSpan = Math.max(maxSpan, ms.count * ms.mean);
+      }
+    }
+  }
+  return maxSpan;
+}
+
+function analyzeTimeline(payload, sessionAgeMs) {
+  if (!Number.isFinite(sessionAgeMs) || sessionAgeMs < 0) return null;
+  const totalInteractions = countInteractions(payload.kinematics?.eventCounts);
+  const powDurationMs = Number.isFinite(payload.pow?.durationMs) && payload.pow.durationMs >= 0
+    ? payload.pow.durationMs : 0;
+  const typingSpanMs = estimateTypingSpanMs(payload.kinematics);
+  const reasons = [];
+  if (sessionAgeMs < 100 && totalInteractions > 50) reasons.push("burst_gt_50_under_100ms");
+  if (sessionAgeMs < 250 && totalInteractions >= 20) reasons.push("burst_gte_20_under_250ms");
+  if (powDurationMs > sessionAgeMs + 500) reasons.push("pow_duration_exceeds_session_age");
+  if (typingSpanMs > sessionAgeMs + 500) reasons.push("typing_duration_exceeds_session_age");
+  return { sessionAgeMs, totalInteractions, powDurationMs, typingSpanMs, reasons };
+}
+
 /**
  * Compute the composite risk score from raw telemetry.
  *
  * @param {Object} payload — decrypted and server-enriched telemetry
  * @param {Object} [headerCheck] — server-computed header profile check
- * @returns {{ score: number, breakdown: Object, clamped: boolean, clampReason?: string }}
+ * @param {Object} [context] — server-owned context ({ sessionAgeMs, subnet, logger })
+ * @returns {{ score: number, breakdown: Object, clamped: boolean, clampReason?: string, securityEvents?: Array }}
  */
-function computeScore(payload, headerCheck) {
+function computeScore(payload, headerCheck, context = {}) {
   if (!payload || Array.isArray(payload) || typeof payload !== "object" || !validTelemetry(payload)) {
     return { score: 0.0, breakdown: {}, clamped: true, clampReason: "missing payload" };
   }
 
   const rt  = scoreRuntime(payload.runtime);
+  const hwAnalysis = analyzeHardwareEvidence(payload.hardware);
   const hw  = scoreHardware(payload.hardware);
   const kin = scoreKinematics(payload.kinematics);
   const pw  = scorePoW(payload.pow);
@@ -99,10 +133,57 @@ function computeScore(payload, headerCheck) {
       clampReason = "HTTP/browser consistency failure";
     }
   }
+
+  // Authoritative server sessionAgeMs never comes from client JSON payload.
+  const serverAgeMs = context && typeof context === "object" ? context.sessionAgeMs : undefined;
+  const timeline = analyzeTimeline(payload, serverAgeMs);
+  if (timeline) {
+    breakdown.timeline = timeline;
+    if (timeline.reasons.length > 0 && score > 0.30) {
+      score = 0.30;
+      clamped = true;
+      clampReason = "impossible telemetry timeline vs server session age";
+    } else if (timeline.reasons.length > 0) {
+      clamped = true;
+      clampReason = clampReason || "impossible telemetry timeline vs server session age";
+    }
+  }
+
   score = round4(clamp01(score));
+
+  const logger = context && typeof context === "object" ? context.logger : undefined;
+  const subnet = context && typeof context === "object" ? context.subnet : undefined;
+  const action = typeof payload.action === "string" ? payload.action : undefined;
+  const securityEvents = [];
+  if (hasIncompleteProbeCoverage(payload.runtime)) {
+    securityEvents.push(emitSecurityWarning(logger, "incomplete_runtime_probes", {
+      subnet, action, reason: "empty_or_incomplete_probe_groups", score,
+    }));
+  }
+  const hwFlagReasons = hwAnalysis.reasons.filter((r) =>
+    ["fonts_ok_empty_measurements", "webgl_ok_missing_renderer", "missing_hardware_probe"].includes(r)
+  );
+  if (hwFlagReasons.length > 0) {
+    securityEvents.push(emitSecurityWarning(logger, "incomplete_hardware_evidence", {
+      subnet, action, reasons: hwFlagReasons, score,
+    }));
+  }
+  if (timeline && timeline.reasons.length > 0) {
+    securityEvents.push(emitSecurityWarning(logger, "impossible_timeline", {
+      subnet,
+      action,
+      sessionAgeMs: timeline.sessionAgeMs,
+      totalInteractions: timeline.totalInteractions,
+      powDurationMs: timeline.powDurationMs,
+      typingSpanMs: Math.round(timeline.typingSpanMs),
+      reasons: timeline.reasons,
+      score,
+    }));
+  }
 
   const result = { score, breakdown, clamped };
   if (clampReason) result.clampReason = clampReason;
+  if (securityEvents.length > 0) result.securityEvents = securityEvents;
   return result;
 }
 

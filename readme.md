@@ -2,7 +2,7 @@
 
 A Node.js browser-signal scoring service with encrypted telemetry, proof of work, short-lived Ed25519 tokens, and a passkey verification path.
 
-Browser telemetry and VM obfuscation are client-controlled signals. They cannot establish human identity or an untampered browser. Passkeys verify possession of an enrolled credential and require user verification; they do not guarantee that a client is human or that a credential is hardware-bound. Synced passkeys are supported.
+Browser telemetry, `vmState`, ECDH/AES-GCM, PoW, and the visual CAPTCHA provide transport confidentiality, single-use session binding, and bot friction—not standalone human authentication. A capable or instrumented client can inspect and reproduce browser-side signals. Production authorization must rely on an independent `authorize(req, action)` policy or WebAuthn Passkeys (which verify possession of an enrolled credential with user verification, including synced passkeys).
 
 ## Requirements
 
@@ -23,10 +23,12 @@ npm start
 
 The development service listens on port 3100. Override it with `node attestation/server.js 3200`. It exposes `GET /collector.js`, `POST /attest`, `POST /attest/verify-challenge`, `GET /pubkey`, and `GET /health`. It does not serve an application page. `/verify` is intentionally absent: verify tokens inside the relying server.
 
-Serve the collector through your application's same-origin proxy:
+Serve the collector through your application's same-origin proxy, or add `crossorigin="anonymous"` (with the embedding origin in `ALLOWED_ORIGINS`) when loading `<script src="...">` from a cross-site origin:
 
 ```html
 <script src="/collector.js"></script>
+<!-- Cross-site embed example: -->
+<!-- <script src="https://attest.example.com/collector.js" crossorigin="anonymous"></script> -->
 <script>
   async function getAttestation() {
     return window.__attestation.execute('login');
@@ -72,7 +74,7 @@ async function main() {
 main().catch(error => { console.error(error.message); process.exitCode = 1; });
 ```
 
-The Redis configuration check requires permission to read `CONFIG GET maxmemory-policy`. Startup fails if that policy permits eviction. Memory exhaustion and Redis outages reject operations; there is no local replay-cache fallback. Use a single Redis primary or compatible shared endpoint; Redis Cluster sharding has not been validated.
+The Redis configuration check requires permission to read `CONFIG GET maxmemory-policy`. Startup fails if that policy permits eviction. Memory exhaustion and Redis outages reject operations; there is no local replay-cache fallback. Multi-key rate-limit and session Lua scripts use per-subnet Cluster hash tags (`{<hash>}`) so Redis Cluster deployments avoid `CROSSSLOT` errors; still validate your Redis/Cluster deployment with live `TEST_REDIS_URL` integration tests before rollout.
 
 Production telemetry alone is denied by this deployment factory. Obtain tokens through the passkey flow. Each instance shares encrypted sessions, challenges, credentials, request limits, and atomic nonce claims. Authentication counter updates use atomic compare-and-set to reject conflicting updates.
 
@@ -97,7 +99,7 @@ Middleware requires explicit canonical `origin` and `host` configuration, for ex
 
 Every verification requires the expected `action`, `origin`, `host`, and a valid `clientIP`. `host` is the full issuer request origin, including scheme, not a bare hostname. Minimum score defaults to 0.70 and cannot be lower. A token is single-use and lasts 45 seconds by default. Failed policy checks do not consume its nonce.
 
-Set `TRUST_PROXY=1` only behind a trusted proxy that overwrites forwarded headers and prevents direct access to the origin. HTTPS termination uses `X-Forwarded-Proto`; malformed or multiple scheme values are rejected. Set `ALLOWED_ORIGINS` to a comma-separated allowlist for telemetry CORS if needed. Passkey routes require the configured exact same origin.
+Set `TRUST_PROXY=1` only behind a trusted proxy that overwrites forwarded headers and prevents direct access to the origin. HTTPS termination uses `X-Forwarded-Proto`; malformed or multiple scheme values are rejected. Set `ALLOWED_ORIGINS` to a comma-separated allowlist for cross-origin or subdomain embeds; cross-site script tags without a `Referer` header require `<script crossorigin="anonymous">` so the browser sends `Origin` consistently on both `GET /collector.js` and `POST /attest`. Passkey routes require the configured exact same origin.
 
 ## Security changes and validation
 
@@ -113,7 +115,7 @@ WebAuthn implementation follows the [SimpleWebAuthn server API](https://simplewe
 
 Adaptive issuance now requires an independent `authorize(req, action)` callback in every environment. For local demonstrations only, pass `{ allowInsecureDemo: true }` to `AdaptiveChallenge` or `createServer`. Production still requires independent authorization; do not expose demo mode publicly. The standalone server intentionally fails without an authorization configuration.
 
-Local rate limits and session stores reject new identities/sessions when full instead of evicting live protection. Size capacity for expected traffic and monitor 429 responses. Redis session quotas now count outstanding sessions and enforce insertion atomically. Deploy this change with pending sessions drained (up to five minutes); old Redis session records lack quota metadata. Redis Cluster is not supported by these multi-key transactions.
+Local rate limits evict expired or clean entries first via an O(1) index while preserving active bans/cooldowns, and session stores reserve subnet slots atomically before compilation (`reserve`/`release`). Both local and Redis session stores (`RedisSessions.reserve`/`release`/`set`) enforce per-subnet quotas atomically across Cluster-tagged Lua keys. Always size capacity for expected traffic and monitor `429` responses.
 
 Encrypted submissions require canonical base64, P-256 keys and 12-byte IVs. Missing hardware evidence earns no hardware credit, malformed telemetry fails scoring, and client timing earns no PoW bonus. Passkey-issued CAPTCHA tokens establish a verification event, not the application account identity or permission to access it.
 

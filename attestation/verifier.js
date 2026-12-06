@@ -6,7 +6,7 @@
 
 const { getClientIP } = require("./ip_mask");
 const { normalizeOrigin } = require("./origin");
-const { verifyToken, verifyTokenAsync, nonceCache, CLOCK_SKEW_S } = require("./token_verify");
+const { verifyToken, verifyTokenAsync, _verifyDemoTokenForTest, nonceCache, CLOCK_SKEW_S } = require("./token_verify");
 
 function sendJSON(res, status, body) {
   if (typeof res.status === "function") {
@@ -65,6 +65,7 @@ function attestationMiddleware(opts = {}) {
 module.exports = {
   verifyToken,
   verifyTokenAsync,
+  _verifyDemoTokenForTest,
   attestationMiddleware,
   nonceCache,
   CLOCK_SKEW_S,

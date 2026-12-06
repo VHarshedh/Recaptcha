@@ -18,9 +18,16 @@ function validModalKinematics(k) {
       !(k.trustedFocusChanges >= 1 && k.focusBeforeTyping === true)) {
     return false;
   }
+  if (k.imeFallbackCount !== undefined &&
+      (!Number.isSafeInteger(k.imeFallbackCount) || k.imeFallbackCount < 0 || k.imeFallbackCount > k.trustedKeydowns)) {
+    return false;
+  }
+  const imeFallback = k.imeFallbackCount || 0;
+  const dwellOk = imeFallback > 0
+    ? (Number.isSafeInteger(k.dwellCount) && k.dwellCount >= 0 && k.dwellCount <= k.trustedKeydowns && (k.dwellCount + imeFallback) >= 6)
+    : (Number.isSafeInteger(k.dwellCount) && k.dwellCount >= 6 && k.dwellCount <= k.trustedKeydowns && k.dwellVariance >= 4);
   return k.untrustedCount === 0 && Number.isSafeInteger(k.trustedKeydowns) && k.trustedKeydowns >= 6 &&
-    Number.isSafeInteger(k.dwellCount) && k.dwellCount >= 6 && k.dwellCount <= k.trustedKeydowns &&
-    k.ttfkMs >= 250 && k.totalTypingMs >= 300 && k.dwellVariance >= 4 && k.intervalVariance >= 8;
+    dwellOk && k.ttfkMs >= 250 && k.totalTypingMs >= 300 && k.intervalVariance >= 8;
 }
 
 module.exports = { validModalKinematics };

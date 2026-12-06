@@ -17,4 +17,17 @@ function requestHostOrigin(req) {
 function requestOrigin(req) {
   return req.headers?.origin === undefined ? requestHostOrigin(req) : normalizeOrigin(req.headers.origin);
 }
-module.exports = { normalizeOrigin, requestHostOrigin, requestOrigin };
+function collectorEmbeddingOrigin(req) {
+  if (req.headers?.origin !== undefined) return normalizeOrigin(req.headers.origin);
+  const referer = req.headers?.referer;
+  if (typeof referer === "string" && referer.length > 0) {
+    try {
+      return normalizeOrigin(new URL(referer).origin);
+    } catch {
+      return "";
+    }
+  }
+  if (req.headers?.["sec-fetch-site"] === "cross-site") return "";
+  return requestHostOrigin(req);
+}
+module.exports = { normalizeOrigin, requestHostOrigin, requestOrigin, collectorEmbeddingOrigin };

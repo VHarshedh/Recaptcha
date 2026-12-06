@@ -8,6 +8,7 @@ const { generateChallenge, verifyPoW } = require("../pow_verifier");
 const { decryptTelemetry, deriveSessionKey, validateEnvelope } = require("../compiler/ecdh_session");
 const { generateVisual, answerHash } = require("./visual_captcha");
 const { validModalKinematics } = require("./modal_kinematics");
+const { emitSecurityWarning } = require("./security_log");
 
 function difficultyForScore(score) {
   if (score < 0.35) return 22;
@@ -32,8 +33,8 @@ function encryptRendering(instructions, session) {
 
 class AdaptiveChallenge {
   constructor(store, { secret = crypto.randomBytes(32), authorize = null, authBypass = null, allowInsecureDemo = false, visualFactory = generateVisual,
-    powFactory = difficulty => ({ ...generateChallenge(), difficulty }) } = {}) {
-    if ((process.env.NODE_ENV === "production" || allowInsecureDemo !== true) &&
+    powFactory = difficulty => ({ ...generateChallenge(), difficulty }), logger = null } = {}) {
+    if ((process.env.NODE_ENV === "production" || process.env.NODE_ENV === "staging" || allowInsecureDemo !== true) &&
         typeof authorize !== "function" && typeof authBypass !== "function")
       throw new Error("Production requires a server-side authorization policy independent of client telemetry");
     this.authorize = authorize;
@@ -42,6 +43,7 @@ class AdaptiveChallenge {
     this.secret = secret;
     this.visualFactory = visualFactory;
     this.powFactory = powFactory;
+    this.logger = typeof logger === "function" ? logger : null;
   }
   async assess(telemetry, req, headerCheck, session, reputationPenalty = 0) {
     if (!telemetry || typeof telemetry.action !== "string" || !telemetry.action || telemetry.action.length > 128) throw new Error("Invalid action");
@@ -59,9 +61,20 @@ class AdaptiveChallenge {
     }
     if (this.authorize && await this.authorize(req, action) !== true)
       return { status: "failed", error: "Independent verification required" };
-    const result = computeScore(telemetry, headerCheck);
-    if (reputationPenalty > 0) result.score = Math.min(0.30, Math.max(0, result.score - reputationPenalty));
-    if (result.score >= 0.70) return { status: "passed", ...result, ...issueToken({ demo: isDemo, score: result.score, action, ipSubnet, origin, host }) };
+    const sessionAgeMs = Number.isFinite(session?.sessionAgeMs)
+      ? session.sessionAgeMs
+      : (Number.isFinite(session?.createdAt) ? Math.max(0, Date.now() - session.createdAt) : undefined);
+    const result = computeScore(telemetry, headerCheck, { sessionAgeMs, subnet: ipSubnet, logger: this.logger });
+    const rawScore = result.score;
+    if (reputationPenalty > 0) {
+      result.score = Math.min(0.30, Math.max(0, result.score - reputationPenalty));
+      if (rawScore >= 0.70) {
+        emitSecurityWarning(this.logger, "repeated_high_score_failure", {
+          subnet: ipSubnet, action, rawScore, score: result.score, reputationPenalty,
+        });
+      }
+    }
+    if (result.score >= 0.70) return { status: "passed", ...(isDemo ? { demo: true } : {}), ...result, ...issueToken({ demo: isDemo, score: result.score, action, ipSubnet, origin, host }) };
     const challengeId = crypto.randomBytes(16).toString("hex");
     const status = result.score < 0.35 ? "step_up_visual" : "step_up_pow";
     const pow = this.powFactory(reputationPenalty > 0 ? 22 : difficultyForScore(result.score));
@@ -79,35 +92,44 @@ class AdaptiveChallenge {
   }
   // Consume before decryption or validation: any attempt burns this challenge.
   async verify(envelope, req) {
-    validateEnvelope(envelope);
-    const entry = await this.store.consume(envelope.sid);
-    if (!entry) throw new Error("unknown, expired, or consumed challenge");
-    const { claims } = entry;
-    if (!claims || Date.now() >= claims.expiresAt || binding(extractHeaderProfile(req)) !== claims.binding)
-      throw new Error("challenge expired or request binding mismatch");
-    if (envelope.cpk !== entry.clientPublicKey) throw new Error("client key mismatch");
-    const data = decryptTelemetry(envelope, entry.keyPair.privateKey, entry.expectedVmState);
-    if (data?.sessionId !== claims.sessionId || data?.challengeId !== claims.challengeId || typeof data.challengeToken !== "string")
-      throw new Error("challenge binding mismatch");
-    const parts = data.challengeToken.split(".");
-    if (parts.length !== 2 || data.challengeToken !== entry.challengeToken ||
-        !equal(Buffer.from(parts[1], "base64url"), crypto.createHmac("sha256", this.secret).update(parts[0]).digest()))
-      throw new Error("invalid challenge signature");
-    // Difficulty, timestamps, score and action always come from server state.
-    if (!verifyPoW({ ...claims.pow, nonce: data.powSolution?.nonce, maxAgeMs: 60_000 }).valid)
-      throw new Error("invalid challenge work");
-    if (claims.status === "step_up_visual") {
-      if (!validModalKinematics(data.modalKinematics)) throw new Error("invalid modal kinematics");
-      if (typeof data.answer !== "string" || !/^[A-Za-z2-9]{6}$/.test(data.answer) ||
-          !equal(answerHash(this.secret, data.answer, claims.challengeId), entry.answerHash))
-        throw new Error("invalid visual answer");
+    const subnet = maskIP(getClientIP(req));
+    try {
+      validateEnvelope(envelope);
+      const entry = await this.store.consume(envelope.sid);
+      if (!entry) throw new Error("unknown, expired, or consumed challenge");
+      const { claims } = entry;
+      if (!claims || Date.now() >= claims.expiresAt || binding(extractHeaderProfile(req)) !== claims.binding)
+        throw new Error("challenge expired or request binding mismatch");
+      if (envelope.cpk !== entry.clientPublicKey) throw new Error("client key mismatch");
+      const data = decryptTelemetry(envelope, entry.keyPair.privateKey, entry.expectedVmState);
+      if (data?.sessionId !== claims.sessionId || data?.challengeId !== claims.challengeId || typeof data.challengeToken !== "string")
+        throw new Error("challenge binding mismatch");
+      const parts = data.challengeToken.split(".");
+      if (parts.length !== 2 || data.challengeToken !== entry.challengeToken ||
+          !equal(Buffer.from(parts[1], "base64url"), crypto.createHmac("sha256", this.secret).update(parts[0]).digest()))
+        throw new Error("invalid challenge signature");
+      // Difficulty, timestamps, score and action always come from server state.
+      if (!verifyPoW({ ...claims.pow, nonce: data.powSolution?.nonce, maxAgeMs: 60_000 }).valid)
+        throw new Error("invalid challenge work");
+      if (claims.status === "step_up_visual") {
+        if (!validModalKinematics(data.modalKinematics)) throw new Error("invalid modal kinematics");
+        if (typeof data.answer !== "string" || !/^[A-Za-z2-9]{6}$/.test(data.answer) ||
+            !equal(answerHash(this.secret, data.answer, claims.challengeId), entry.answerHash))
+          throw new Error("invalid visual answer");
+      }
+      if (this.authorize && (!this.authBypass || await this.authBypass(req, claims.action) !== true) &&
+          await this.authorize(req, claims.action) !== true)
+        throw new Error("Independent verification required");
+      // A step-up is a policy override, not evidence that passive telemetry improved.
+      const isDemo = !(this.authorize || this.authBypass);
+      return { status: "passed", ...(isDemo ? { demo: true } : {}), passiveScore: claims.score, score: 0.70,
+        ...issueToken({ demo: isDemo, score: 0.70, action: claims.action, ipSubnet: claims.ipSubnet, origin: claims.origin, host: claims.host }) };
+    } catch (err) {
+      emitSecurityWarning(this.logger, "challenge_verification_failed", {
+        subnet, reason: err?.message || "challenge_failed",
+      });
+      throw err;
     }
-    if (this.authorize && (!this.authBypass || await this.authBypass(req, claims.action) !== true) &&
-        await this.authorize(req, claims.action) !== true)
-      throw new Error("Independent verification required");
-    // A step-up is a policy override, not evidence that passive telemetry improved.
-    return { status: "passed", passiveScore: claims.score, score: 0.70,
-      ...issueToken({ demo: !(this.authorize || this.authBypass), score: 0.70, action: claims.action, ipSubnet: claims.ipSubnet, origin: claims.origin, host: claims.host }) };
   }
 }
 

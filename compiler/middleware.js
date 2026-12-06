@@ -5,6 +5,7 @@
 "use strict";
 
 const { extractHeaderProfile, verifyHeaderConsistency } = require("../attestation/header_check");
+const { collectorEmbeddingOrigin } = require("../attestation/origin");
 const { compileAsync } = require("./compile_async");
 const { decryptTelemetry, validateEnvelope } = require("./ecdh_session");
 const { generateChallenge, verifyPoW } = require("../pow_verifier");
@@ -46,11 +47,15 @@ function createMiddleware(opts = {}) {
       });
 
       if (ecdhKeyPair) {
+        const headerProfile = extractHeaderProfile(req);
+        const embeddedOrigin = collectorEmbeddingOrigin(req);
+        if (embeddedOrigin) headerProfile.origin = embeddedOrigin;
         const stored = await sessionStore.set(ecdhKeyPair.id, {
           keyPair: ecdhKeyPair,
           expectedVmState,
           ipSubnet: subnet,
-          headerProfile: extractHeaderProfile(req),
+          headerProfile,
+          createdAt: Date.now(),
           pow: { challenge, difficulty, issuedAt },
         }, reservationId);
         reservationId = null;
@@ -100,23 +105,74 @@ function createMiddleware(opts = {}) {
  * Create a handler for POST /attest that decrypts the ECDH-encrypted
  * telemetry and forwards the plaintext to the scoring pipeline.
  */
+function readEncryptedBody(req, maxBytes = 65_536, timeoutMs = 10_000) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    let settled = false;
+    let timer = null;
+    const cleanup = () => {
+      if (timer) { clearTimeout(timer); timer = null; }
+      req.removeListener("data", onData);
+      req.removeListener("end", onEnd);
+      req.removeListener("error", onError);
+      req.removeListener("close", onClose);
+    };
+    const finish = (err, buf) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (err) reject(err);
+      else resolve(buf);
+    };
+    const onData = (chunk) => {
+      size += chunk.length;
+      if (size > maxBytes) {
+        req.pause();
+        finish(Object.assign(new Error("payload too large"), { status: 413 }));
+      } else {
+        chunks.push(chunk);
+      }
+    };
+    const onEnd = () => finish(null, Buffer.concat(chunks));
+    const onError = (err) => finish(err);
+    const onClose = () => {
+      if (!settled) finish(new Error("request aborted"));
+    };
+    timer = setTimeout(() => {
+      req.pause();
+      finish(Object.assign(new Error("request body timeout"), { status: 408 }));
+    }, timeoutMs);
+    req.on("data", onData);
+    req.on("end", onEnd);
+    req.on("error", onError);
+    req.on("close", onClose);
+  });
+}
+
 function createDecryptHandler(sessionStore, onTelemetry, onFailure = () => {}) {
   return async function decryptHandler(req, res) {
     try {
-      const chunks = [];
-      let size = 0;
-      for await (const chunk of req) {
-        size += chunk.length;
-        if (size > 65_536) {
-          res.writeHead(413);
-          return res.end();
+      let rawBody;
+      try {
+        rawBody = await readEncryptedBody(req);
+      } catch (readErr) {
+        if (readErr && (readErr.status === 413 || readErr.status === 408)) {
+          await onFailure(req);
+          if (!res.writableEnded) {
+            res.setHeader("Connection", "close");
+            res.once("finish", () => req.destroy());
+            res.writeHead(readErr.status, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ error: readErr.status === 413 ? "payload too large" : "request body timeout" }));
+          }
+          return;
         }
-        chunks.push(chunk);
+        throw readErr;
       }
 
       let body;
       try {
-        body = JSON.parse(Buffer.concat(chunks).toString("utf-8"));
+        body = JSON.parse(rawBody.toString("utf-8"));
       } catch {
         res.writeHead(400, { "Content-Type": "application/json" });
         return res.end(JSON.stringify({ error: "invalid JSON" }));
@@ -174,9 +230,10 @@ function createDecryptHandler(sessionStore, onTelemetry, onFailure = () => {}) {
         reason: powVerification.reason,
       };
 
+      const sessionAgeMs = Number.isFinite(session.createdAt) ? Math.max(0, Date.now() - session.createdAt) : undefined;
       return await onTelemetry(plaintext, req, res,
         verifyHeaderConsistency(session.headerProfile, extractHeaderProfile(req), plaintext),
-        { ...session, sessionId: body.sid, clientPublicKey: body.cpk });
+        { ...session, sessionId: body.sid, clientPublicKey: body.cpk, sessionAgeMs });
     } catch (err) {
       try { await onFailure(req); } catch {}
       console.error("[attest] decrypt error:", err.message);

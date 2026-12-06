@@ -3,7 +3,11 @@
  *
  * Server side:  generate per-request P-256 key pairs, decrypt client payloads.
  * Client side:  generate JS code that performs ECDH + AES-GCM in-browser via
- *               Web Crypto API. The executing client can still inspect telemetry.
+ *               Web Crypto API. Together with `vmState`, this provides transport
+ *               confidentiality, single-use session binding, and bot friction—not
+ *               standalone human authentication; an instrumented client can still
+ *               inspect or forge telemetry. Production auth requires `authorize`
+ *               or WebAuthn Passkeys.
  */
 
 "use strict";

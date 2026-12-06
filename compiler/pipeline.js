@@ -4,6 +4,11 @@
  * Orchestrates source template assembly, ECDH code generation,
  * control-flow-flattened collector codegen, string encryption,
  * identifier randomization, and dead-code injection.
+ *
+ * Security boundary: client telemetry, `vmState`, ECDH/AES-GCM, PoW, and the
+ * visual CAPTCHA provide transport confidentiality, session binding, and bot
+ * friction—not standalone human authentication. Production authorization must
+ * use an independent `authorize` callback or WebAuthn Passkeys.
  */
 
 "use strict";

@@ -26,6 +26,8 @@ const { normalizeOrigin } = require("./origin");
 
 const HEADER = Object.freeze({ alg: "EdDSA", typ: "ATT+JWT" });
 const HEADER_B64 = toBase64URL(JSON.stringify(HEADER));
+const DEMO_HEADER = Object.freeze({ alg: "EdDSA", typ: "ATT-DEMO+JWT" });
+const DEMO_HEADER_B64 = toBase64URL(JSON.stringify(DEMO_HEADER));
 
 const MIN_TTL_S = 30;
 const MAX_TTL_S = 60;
@@ -93,7 +95,8 @@ function issueToken({ score, action, ipSubnet, ttlS, nowMs, origin = "", host = 
   const claimsB64 = toBase64URL(JSON.stringify(claims));
 
   // ── Sign ──────────────────────────────────────────────────────────
-  const signingInput = `${HEADER_B64}.${claimsB64}`;
+  const activeHeaderB64 = demo ? DEMO_HEADER_B64 : HEADER_B64;
+  const signingInput = `${activeHeaderB64}.${claimsB64}`;
   const signature = crypto.sign(null, Buffer.from(signingInput), privateKey);
   const sigB64 = bufferToBase64URL(signature);
 

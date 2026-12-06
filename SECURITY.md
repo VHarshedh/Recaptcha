@@ -1,9 +1,11 @@
 # Attestation security and deployment
 
-This system scores consistency signals. It does not authenticate a human or
-prove execution in an untampered browser. Public keys, challenges, state-machine
-constants, event counts, and engine error strings are available to or supplied
-by the client. A sufficiently capable client can reproduce them.
+Client telemetry, `vmState`, ECDH/AES-GCM encryption, PoW, and the visual CAPTCHA
+provide transport confidentiality, single-use session binding, and bot friction—not
+standalone human authentication. Production authorization must enforce an independent
+server-side `authorize(req, action)` callback or WebAuthn Passkeys. Public keys,
+challenges, state-machine constants, event counts, and engine error strings are
+exposed to the client, so a capable or instrumented client can reproduce them.
 
 Each build advances a random signed 32-bit state through six collector
 dispatch stages. Each stage executes its own per-build randomized typed-array
@@ -137,8 +139,7 @@ include `origin` and `host` claims; standalone verification of bound tokens must
 pass both expected values to `verifyToken`. HTTP verification and middleware derive
 them from the request automatically. Low-level legacy issuance without origin/host
 remains available for existing integrations, but such tokens fail the HTTP
-origin/host checks. Cross-origin collector loads must use CORS mode so their
-Origin header is present consistently on collection and submission.
+origin/host checks. Cross-site collector `<script>` embeds require `<script crossorigin="anonymous">` (when no allowed `Referer` is sent) so browsers send the `Origin` header consistently on `GET /collector.js` and `POST /attest`.
 
 Host scheme is inferred from the actual socket, not forwarded headers. If TLS
 terminates at a reverse proxy, configure the external page origin explicitly and

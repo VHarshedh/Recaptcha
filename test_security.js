@@ -67,7 +67,7 @@ async function main() {
         sid: build.ecdhKeyPair.id, cpk: build.ecdhKeyPair.publicKeyBase64,
         iv: Buffer.alloc(12).toString("base64"), ct: Buffer.alloc(32).toString("base64") }) });
       assert.equal(response.status, 400);
-      if (i === 2) assert.equal(reputation.penalty("127.0.0.1"), 0.50);
+      if (i === 2) assert.equal(reputation.penalty(maskIP("127.0.0.1")), 0.50);
     }
     assert.equal((await fetch(origin + "/collector.js")).status, 429);
   } finally { await new Promise(resolve => failureServer.close(resolve)); }

@@ -9,6 +9,7 @@ const { NonceCache } = require("./nonce_cache");
 const nonceCache = new NonceCache(120_000);
 const CLOCK_SKEW_S = 5;
 const SHARED_CHECK = Symbol("shared replay verification");
+const DEMO_TEST_GUARD = Symbol("demo test verification");
 
 function fail(reason) {
   return { valid: false, reason };
@@ -56,9 +57,11 @@ function verifyToken(token, opts = {}) {
   } catch {
     return fail("malformed header");
   }
-  if (!header || typeof header !== "object" || Array.isArray(header) || header.alg !== "EdDSA" || header.typ !== "ATT+JWT") {
+  if (!header || typeof header !== "object" || Array.isArray(header) || header.alg !== "EdDSA" ||
+      (header.typ !== "ATT+JWT" && header.typ !== "ATT-DEMO+JWT")) {
     return fail("unsupported token header");
   }
+  const isDemoHeader = header.typ === "ATT-DEMO+JWT";
 
   const signingInput = Buffer.from(`${headerB64}.${claimsB64}`);
   const signature = base64URLToBuffer(sigB64);
@@ -79,9 +82,15 @@ function verifyToken(token, opts = {}) {
   }
 
   // Puzzle/telemetry demo results are not independent verification. Never
-  // permit them at a production relying party, including with an opt-in flag.
+  // permit them at a production or staging relying party, and require an
+  // explicit test-only guard (NODE_ENV === "test" or _verifyDemoTokenForTest).
   if (typeof claims?.demo !== "boolean") return fail("invalid demo marker");
-  if (claims?.demo === true && (opts.allowInsecureDemo !== true || process.env.NODE_ENV === "production"))
+  if (isDemoHeader !== claims.demo) return fail("token header/demo mismatch");
+  const demoAuthorized = opts.allowInsecureDemo === true &&
+    process.env.NODE_ENV !== "production" &&
+    process.env.NODE_ENV !== "staging" &&
+    (process.env.NODE_ENV === "test" || opts[DEMO_TEST_GUARD] === true);
+  if ((isDemoHeader || claims.demo === true) && !demoAuthorized)
     return fail("Demo puzzle token cannot authorize access");
 
   if (process.env.NODE_ENV === "production" && opts[SHARED_CHECK] !== true &&
@@ -159,9 +168,17 @@ async function verifyTokenAsync(token, opts = {}) {
   }
 }
 
+function _verifyDemoTokenForTest(token, opts = {}) {
+  if (process.env.NODE_ENV === "production" || process.env.NODE_ENV === "staging") {
+    return fail("Demo puzzle token cannot authorize access");
+  }
+  return verifyToken(token, { ...opts, allowInsecureDemo: true, [DEMO_TEST_GUARD]: true });
+}
+
 module.exports = {
   verifyToken,
   verifyTokenAsync,
+  _verifyDemoTokenForTest,
   nonceCache,
   CLOCK_SKEW_S,
 };

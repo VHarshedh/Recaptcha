@@ -128,6 +128,18 @@ function computeRuntimePenalty(rt) {
   return Math.max(clamp01(rt.confidence_penalty), anomalyPenalty);
 }
 
+const REQUIRED_PROBE_GROUPS = Object.freeze(["native", "receiver", "collections"]);
+
+function hasIncompleteProbeCoverage(rt) {
+  if (!rt || typeof rt !== "object" || rt.probeGroups === undefined) return false;
+  if (!rt.probeGroups || typeof rt.probeGroups !== "object" || Array.isArray(rt.probeGroups)) return true;
+  const recognized = Object.keys(rt.probeGroups).filter((group) =>
+    Object.prototype.hasOwnProperty.call(RUNTIME_CODE_WEIGHTS, group)
+  );
+  if (recognized.length === 0) return true;
+  return REQUIRED_PROBE_GROUPS.some((group) => !Array.isArray(rt.probeGroups[group]));
+}
+
 /**
  * Runtime Integrity sub-score (0–1).
  * Computes the runtime penalty server-side from structured probeGroups
@@ -143,6 +155,9 @@ function scoreRuntime(rt) {
   if (Array.isArray(rt.anomalies) && rt.anomalies.length > 5) {
     score -= 0.1 * clamp01((rt.anomalies.length - 5) / 10);
   }
+  if (hasIncompleteProbeCoverage(rt)) {
+    score = Math.min(score, 0.40);
+  }
   return clamp01(score);
 }
 
@@ -150,6 +165,8 @@ module.exports = {
   RUNTIME_CODE_WEIGHTS,
   RUNTIME_GROUP_DEFAULT_WEIGHTS,
   RUNTIME_ANOMALY_RULES,
+  REQUIRED_PROBE_GROUPS,
+  hasIncompleteProbeCoverage,
   computeRuntimePenalty,
   scoreRuntime,
 };

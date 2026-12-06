@@ -2,52 +2,104 @@
 
 const { clamp01 } = require("./utils");
 
-/**
- * Hardware Consistency sub-score (0–1).
- */
-function scoreHardware(hw) {
-  if (!hw || typeof hw !== "object") return 0;
+const NON_EMPTY_STR = (v) => typeof v === "string" && v.trim().length > 0;
 
-  if (!hw.profile || !Number.isSafeInteger(hw.profile.hardwareConcurrency) || hw.profile.hardwareConcurrency < 1) return 0;
-  let score = 1.0;
+/**
+ * Inspect hardware probe completeness and consistency without reading
+ * or trusting client-claimed confidence scores.
+ */
+function analyzeHardwareEvidence(hw) {
+  if (!hw || typeof hw !== "object") return { validProfile: false, penalty: 1, reasons: ["missing_hardware"] };
+  if (!hw.profile || !Number.isSafeInteger(hw.profile.hardwareConcurrency) || hw.profile.hardwareConcurrency < 1) {
+    return { validProfile: false, penalty: 1, reasons: ["missing_hardware_profile"] };
+  }
+
+  let penalty = 0;
+  const reasons = [];
+  const fullCollectorSchema = hw.version !== undefined || hw.geometry !== undefined || hw.timing !== undefined;
 
   if (hw.webgl && typeof hw.webgl === "object") {
     if (Array.isArray(hw.webgl.softwareRasterizers) && hw.webgl.softwareRasterizers.length > 0) {
-      score -= 0.35;
+      penalty += 0.35;
+      reasons.push("software_rasterizer");
     }
-    if (hw.webgl.legacyDirect3D9 === true) score -= 0.10;
-    if (hw.webgl.status === "unavailable") score -= 0.15;
+    if (hw.webgl.legacyDirect3D9 === true) penalty += 0.10;
+    if (hw.webgl.status === "unavailable") {
+      penalty += 0.15;
+    } else if (hw.webgl.status === "ok") {
+      const hasVendor = NON_EMPTY_STR(hw.webgl.unmaskedVendor) || NON_EMPTY_STR(hw.webgl.vendor);
+      const hasRenderer = NON_EMPTY_STR(hw.webgl.unmaskedRenderer) || NON_EMPTY_STR(hw.webgl.renderer);
+      if (!hasVendor || !hasRenderer) {
+        penalty += 0.25;
+        reasons.push("webgl_ok_missing_renderer");
+      }
+    } else {
+      penalty += 0.15;
+      reasons.push("webgl_not_ok");
+    }
+  } else if (fullCollectorSchema) {
+    penalty += 0.15;
+    reasons.push("missing_hardware_probe");
   }
 
   if (hw.audio && typeof hw.audio === "object") {
-    if (hw.audio.silent === true) score -= 0.15;
-    if (hw.audio.status === "error") score -= 0.10;
+    if (hw.audio.silent === true) penalty += 0.15;
+    if (hw.audio.status === "error") {
+      penalty += 0.10;
+    } else if (hw.audio.status !== "ok") {
+      penalty += 0.15;
+      reasons.push("audio_not_ok");
+    }
+  } else if (fullCollectorSchema) {
+    penalty += 0.15;
+    reasons.push("missing_hardware_probe");
   }
 
   // Canvas 2D / Fonts availability (scored signal, not cryptographic KDF)
-  if ((hw.fonts && typeof hw.fonts === "object" && hw.fonts.status === "unavailable") ||
-      hw.canvas2d === false) {
-    score -= 0.15;
+  const hasFonts = hw.fonts && typeof hw.fonts === "object";
+  if ((hasFonts && hw.fonts.status === "unavailable") || hw.canvas2d === false) {
+    penalty += 0.15;
+  } else if (hasFonts) {
+    const measures = Array.isArray(hw.fonts.measurements) ? hw.fonts.measurements : [];
+    if (hw.fonts.status === "ok" && measures.length === 0) {
+      penalty += 0.30;
+      reasons.push("fonts_ok_empty_measurements");
+    } else if (hw.fonts.status !== "ok") {
+      penalty += 0.15;
+      reasons.push("fonts_not_ok");
+    }
+  } else if (fullCollectorSchema) {
+    penalty += 0.15;
+    reasons.push("missing_hardware_probe");
   }
 
   if (hw.geometry && typeof hw.geometry === "object" && hw.geometry.checks) {
     const checks = hw.geometry.checks;
-    if (checks.outerAtLeastInner === false)     score -= 0.05;
-    if (checks.availableWithinScreen === false) score -= 0.05;
+    if (checks.outerAtLeastInner === false)     penalty += 0.05;
+    if (checks.availableWithinScreen === false) penalty += 0.05;
   }
 
   if (Array.isArray(hw.anomalies)) {
     const moderate = hw.anomalies.filter(a => a && a.strength === "moderate").length;
     const weak     = hw.anomalies.filter(a => a && a.strength === "weak").length;
-    score -= moderate * 0.15;
-    score -= weak * 0.03;
+    penalty += moderate * 0.15;
+    penalty += weak * 0.03;
   }
 
   if (hw.consistency === "discrepancies_observed") {
-    score -= 0.10;
+    penalty += 0.10;
   }
 
-  return clamp01(score);
+  return { validProfile: true, penalty, reasons };
 }
 
-module.exports = { scoreHardware };
+/**
+ * Hardware Consistency sub-score (0–1).
+ */
+function scoreHardware(hw) {
+  const analysis = analyzeHardwareEvidence(hw);
+  if (!analysis.validProfile) return 0;
+  return clamp01(1.0 - analysis.penalty);
+}
+
+module.exports = { scoreHardware, analyzeHardwareEvidence };

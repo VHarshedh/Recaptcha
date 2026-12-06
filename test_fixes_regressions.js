@@ -12,6 +12,22 @@ const {
   testPass2RedisRateLimiterParity,
   testPass2DeduplicatedCanonicalsAndShims,
 } = require("./tests/pass2_hardening");
+const {
+  testDemoTokenBoundary,
+  testIPv6SubnetRateLimiting,
+  testCrossOriginCollectorRefererFlow,
+  testHttpHardeningTimeouts413HeadersAndPasskeys,
+} = require("./tests/p0_hardening");
+const {
+  testP1ProbeCoverageAndHardwareValidation,
+  testP1WallClockTimelineAndSimForgedProfile,
+  testP1MobileImeVisualCaptchaFlow,
+} = require("./tests/p1_hardening");
+const {
+  testP2RedisClusterTagsAndReservations,
+  testP2DeploymentReconnectAndErrorLogging,
+  testP2DocsAndPackagingHygiene,
+} = require("./tests/p2_hardening");
 
 async function main() {
   await testFix1ModalUxAndMonotonicity();
@@ -24,7 +40,17 @@ async function main() {
   await testPass2SessionStoreSubnetAndToctou();
   await testPass2RedisRateLimiterParity();
   testPass2DeduplicatedCanonicalsAndShims();
-  console.log("All targeted regression checks for Fixes 1-5 and Pass 2 hardening passed");
+  await testDemoTokenBoundary();
+  await testIPv6SubnetRateLimiting();
+  await testCrossOriginCollectorRefererFlow();
+  await testHttpHardeningTimeouts413HeadersAndPasskeys();
+  await testP1ProbeCoverageAndHardwareValidation();
+  await testP1WallClockTimelineAndSimForgedProfile();
+  await testP1MobileImeVisualCaptchaFlow();
+  await testP2RedisClusterTagsAndReservations();
+  await testP2DeploymentReconnectAndErrorLogging();
+  testP2DocsAndPackagingHygiene();
+  console.log("All targeted regression checks for Fixes 1-5, Pass 2, P0, P1, and P2 hardening passed");
 }
 
 main().catch((err) => {

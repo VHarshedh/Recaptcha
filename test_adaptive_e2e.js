@@ -5,6 +5,7 @@ const { hashPoW, createScratchpad } = require("./pow_verifier");
 const vm = require("node:vm");
 const fs = require("node:fs");
 const { RateLimiter } = require("./attestation/rate_limiter");
+const { maskIP } = require("./attestation/ip_mask");
 const { createServer } = require("./attestation/server");
 const { SessionStore } = require("./compiler/middleware");
 const { AdaptiveChallenge, difficultyForScore } = require("./attestation/adaptive_challenge");
@@ -12,7 +13,7 @@ const { generateVisual, renderAnswer, answerHash, ALPHABET } = require("./attest
 const { generateEphemeralKeyPair, deriveSessionKey } = require("./compiler/ecdh_session");
 const { extractHeaderProfile, verifyHeaderConsistency } = require("./attestation/header_check");
 const { generateChallenge, countLeadingZeroBits } = require("./pow_verifier");
-const { verifyToken } = require("./attestation/verifier");
+const { verifyToken, _verifyDemoTokenForTest } = require("./attestation/verifier");
 const { compile } = require("./compiler/pipeline");
 
 function solve(challenge, difficulty) {
@@ -75,6 +76,7 @@ async function main() {
     const key = deriveSessionKey(crypto.diffieHellman({ privateKey: client.privateKey, publicKey: kp.publicKey }), state);
     const pow = { ...generateChallenge(), difficulty: 8 };
     sessions.set(kp.id, { keyPair: kp, expectedVmState: state, headerProfile: requestProfile, pow });
+    sessions._map.get(kp.id).createdAt -= 1500;
     function encrypt(data) {
       const iv = crypto.randomBytes(12), cipher = crypto.createCipheriv("aes-256-gcm", key, iv);
       const ct = Buffer.concat([cipher.update(JSON.stringify(data)), cipher.final(), cipher.getAuthTag()]);
@@ -89,8 +91,14 @@ async function main() {
   }
   function checkToken(result) {
     assert.equal(result.status, "passed");
+    if (Object.prototype.hasOwnProperty.call(result, "demo")) assert.equal(result.demo, true);
+    const header = JSON.parse(Buffer.from(result.token.split(".")[0], "base64url").toString("utf8"));
+    assert.equal(header.typ, "ATT-DEMO+JWT");
     assert.equal(verifyToken(result.token, { clientIP: "127.0.0.1", action: "login", origin, host: origin }).valid, false);
-    const verified = verifyToken(result.token, { allowInsecureDemo: true, clientIP: "127.0.0.1", action: "login", minScore: 0.70, origin, host: origin });
+    if (process.env.NODE_ENV !== "test") {
+      assert.equal(verifyToken(result.token, { allowInsecureDemo: true, clientIP: "127.0.0.1", action: "login", origin, host: origin }).valid, false);
+    }
+    const verified = _verifyDemoTokenForTest(result.token, { clientIP: "127.0.0.1", action: "login", minScore: 0.70, origin, host: origin });
     assert(verified.valid, verified.reason);
     assert.equal(verified.claims.demo, true);
   }
@@ -113,7 +121,7 @@ async function main() {
 
     const suspicious = human(); suspicious.runtime.confidence_penalty = 0.8;
     for (const answer of ["ZZZZZZ", "abc234"]) {
-      rateLimiter.success("127.0.0.1");
+      rateLimiter.success(maskIP("127.0.0.1"));
       fx = fixture(); const low = (await fx.assess(suspicious)).data;
       assert.equal(low.status, "step_up_visual"); assert.equal(requestedDifficulty, 22); assert.equal(low.token, undefined);
       assert(!JSON.stringify(low).includes("ABC234"));
@@ -170,15 +178,16 @@ async function main() {
     assert(verifyHeaderConsistency(firefox, firefox, { ...human(), hardware: { profile: { userAgent: firefox.ua } } }).penalty >= 0.5);
     console.log("Expiry, signature, bad-work, header spoofing, and session-binding checks passed");
 
-    for (let i = 0; i < 3; i++) rateLimiter.failure("127.0.0.1");
+    for (let i = 0; i < 3; i++) rateLimiter.failure(maskIP("127.0.0.1"));
     const penalized = (await fixture().assess(human())).data;
     assert.equal(penalized.status, "step_up_visual"); assert(penalized.score <= 0.30);
     assert.equal(requestedDifficulty, 22);
     // Exercise generated crypto + flattened orchestrator, with an actual server token.
-    rateLimiter.success("127.0.0.1");
+    rateLimiter.success(maskIP("127.0.0.1"));
     const build = compile({ rawSourceOverride: `var RuntimeIntegrity={collect:()=>(${JSON.stringify(human().runtime)})}; var HardwareConsistency={collect:async()=>(${JSON.stringify(human().hardware)})}; var Kinematics={getBiometricVector:()=>(${JSON.stringify(human().kinematics)})};` });
     sessions.set(build.ecdhKeyPair.id, { keyPair: build.ecdhKeyPair, expectedVmState: build.expectedVmState,
       headerProfile: requestProfile, pow: { ...build.pow, issuedAt: Number(build.pow.challenge.split(".")[0]) } });
+    sessions._map.get(build.ecdhKeyPair.id).createdAt -= 1500;
     const subtle = {};
     for (const name of ["encrypt", "decrypt", "importKey", "generateKey", "deriveBits", "exportKey", "digest"])
       subtle[name] = crypto.webcrypto.subtle[name].bind(crypto.webcrypto.subtle);
