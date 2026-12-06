@@ -46,6 +46,7 @@
       native: [],
       receiver: [],
       collections: [],
+      network: [],
       "automation-stack": [],
       "automation-globals": [],
       stack: [],
@@ -180,6 +181,33 @@
         if (nav.permissions) nativeFunction(nav.permissions.query, 'Permissions.query');
         else note('coverage', 0, 'Permissions API unavailable', 'permissions_unavailable');
         // Do not issue a permissions query: source inspection needs no prompt.
+      });
+      safe('SubtleCrypto', function () {
+        const subtleProto = root.SubtleCrypto && root.SubtleCrypto.prototype;
+        if (!subtleProto) return;
+        for (const method of ['digest', 'encrypt', 'deriveBits', 'importKey', 'generateKey']) {
+          nativeFunction(subtleProto[method], 'SubtleCrypto.prototype.' + method);
+        }
+        if (root.crypto && root.crypto.subtle) {
+          if (proto(root.crypto.subtle) !== subtleProto)
+            note('native', 0.65, 'crypto.subtle: unexpected prototype', 'unexpected_proto');
+          for (const method of ['digest', 'encrypt', 'deriveBits', 'importKey', 'generateKey']) {
+            if (hasOwn(root.crypto.subtle, method))
+              note('native', 0.65, 'crypto.subtle.' + method + ': own property shadows prototype', 'unexpected_descriptor');
+          }
+        }
+      });
+      safe('window.fetch', function () {
+        if (typeof root.fetch !== 'function') {
+          note('network', 0.25, 'window.fetch: missing or non-callable', 'non_callable_fetch');
+          return;
+        }
+        const fetchSrc = apply(stringify, root.fetch, []);
+        if (!nativeShape.test(fetchSrc) ||
+            apply(root.fetch.toString, root.fetch, []) !== fetchSrc ||
+            hasOwn(root.fetch, 'toString')) {
+          note('network', 0.25, 'window.fetch: non-native wrapper detected', 'wrapped_fetch');
+        }
       });
     }
 

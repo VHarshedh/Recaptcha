@@ -20,12 +20,32 @@ function solvePoW(challenge, difficulty) {
   }
 }
 
-const VALID_FONT_SAMPLE = {
-  text: "mmmmWWWWiiiIl1 0123456789",
-  fallback: "monospace",
-  baseline: { width: 320.5, left: 1.2, right: 319.3, inkWidth: 320.5 },
-  target: { width: 318.2, left: 1.1, right: 317.1, inkWidth: 318.2 },
-};
+const VALID_FONT_SAMPLES = [
+  {
+    text: "mmmmWWWWiiiIl1 0123456789",
+    fallback: "monospace",
+    baseline: { width: 320.5, left: 1.2, right: 319.3, inkWidth: 320.5 },
+    target: { width: 318.2, left: 1.1, right: 317.1, inkWidth: 318.2 },
+  },
+  {
+    text: "mmmmWWWWiiiIl1 0123456789",
+    fallback: "serif",
+    baseline: { width: 310.0, left: 1.0, right: 309.0, inkWidth: 310.0 },
+    target: { width: 314.0, left: 1.1, right: 312.9, inkWidth: 314.0 },
+  },
+  {
+    text: "Hamburgefontsiv AV fi ffi",
+    fallback: "monospace",
+    baseline: { width: 290.5, left: 1.2, right: 289.3, inkWidth: 290.5 },
+    target: { width: 295.0, left: 1.1, right: 293.9, inkWidth: 295.0 },
+  },
+  {
+    text: "Hamburgefontsiv AV fi ffi",
+    fallback: "serif",
+    baseline: { width: 282.0, left: 1.0, right: 281.0, inkWidth: 282.0 },
+    target: { width: 288.0, left: 1.1, right: 286.9, inkWidth: 288.0 },
+  },
+];
 
 function makeAdaptedSchemaCompletePayload(ua) {
   return {
@@ -75,7 +95,7 @@ function makeAdaptedSchemaCompletePayload(ua) {
         measurements: [{
           family: '"Segoe UI"',
           distinguishableFromFallback: true,
-          samples: [VALID_FONT_SAMPLE],
+          samples: VALID_FONT_SAMPLES,
         }],
       },
       geometry: {
@@ -90,7 +110,7 @@ function makeAdaptedSchemaCompletePayload(ua) {
       version: 1,
       running: true,
       eventCounts: { mousemove: 12, keydown: 4, keyup: 4, rejectedUntrusted: 0 },
-      mouse: { pointCount: 45, entropyRatio: 0.92, zeroJerkRatio: 0.03, nearConstantJerkRatio: 0.10 },
+      mouse: { pointCount: 12, entropyRatio: 0.92, zeroJerkRatio: 0.03, nearConstantJerkRatio: 0.10 },
       typing: {
         dwell: { milliseconds: { count: 4, mean: 60 }, coefficientOfVariation: 0.21 },
         interval: { milliseconds: { count: 4, mean: 100 }, coefficientOfVariation: 0.35 },
@@ -239,6 +259,76 @@ function testP3TimelinePlatformAndStubFonts() {
   const countMismatchScored = computeScore(countMismatchPayload, null, { sessionAgeMs: 1500, subnet: "127.0.0.0/24", logger });
   assert(countMismatchScored.score <= 0.30, `expected typing count mismatch clamp <= 0.30, got ${countMismatchScored.score}`);
   assert(logs.some((e) => e.event === "inconsistent_kinematics_counts"));
+
+  // mouse.pointCount exceeding eventCounts.mousemove is clamped <= 0.30.
+  const mouseMismatchPayload = structuredClone(adapted);
+  mouseMismatchPayload.kinematics.mouse.pointCount = 50;
+  mouseMismatchPayload.kinematics.eventCounts.mousemove = 12;
+  const mouseMismatchScored = computeScore(mouseMismatchPayload, null, { sessionAgeMs: 1500, subnet: "127.0.0.0/24", logger });
+  assert(mouseMismatchScored.score <= 0.30, `expected mouse pointCount mismatch clamp <= 0.30, got ${mouseMismatchScored.score}`);
+
+  // Single-sample font stub missing the 4-sample monospace+serif matrix fails font matrix validation.
+  const oneSamplePayload = structuredClone(adapted);
+  oneSamplePayload.hardware.fonts.measurements[0].samples = [VALID_FONT_SAMPLES[0]];
+  assert(_scoreHardware(oneSamplePayload.hardware) <= 0.70);
+
+  // Browser runtime integrity: SubtleCrypto override triggers >=0.65 tampering (clamp <= 0.10),
+  // whereas wrapping window.fetch triggers soft 0.25 "network" deduction without hard clamp.
+  const fs = require("node:fs");
+  const path = require("node:path");
+  const vm = require("node:vm");
+  const { ROOT_DIR } = require("./helpers");
+  const rtSrc = fs.readFileSync(path.join(ROOT_DIR, "client/runtime_integrity.js"), "utf8");
+  function makeBrowserCtx(fetchFn, subtleDigestFn) {
+    const ctx = vm.createContext({
+      console: { debug() {} },
+    });
+    vm.runInContext(`
+      var innerNative = Array.prototype.join;
+      var nativeGetter = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "byteLength").get;
+      function Navigator() {}
+      Navigator.prototype = Object.create(Object.prototype);
+      Object.defineProperty(Navigator.prototype, "languages", {
+        configurable: true,
+        get: nativeGetter
+      });
+      function SubtleCrypto() {}
+      SubtleCrypto.prototype.digest = innerNative;
+      SubtleCrypto.prototype.encrypt = innerNative;
+      SubtleCrypto.prototype.deriveBits = innerNative;
+      SubtleCrypto.prototype.importKey = innerNative;
+      SubtleCrypto.prototype.generateKey = innerNative;
+      var navigator = Object.create(Navigator.prototype);
+      navigator.permissions = { query: innerNative };
+      var crypto = { subtle: Object.create(SubtleCrypto.prototype) };
+      var document = {};
+      var fetch = innerNative;
+      var window = this;
+    `, ctx, { filename: "host.js" });
+    if (fetchFn) ctx.fetch = fetchFn;
+    if (subtleDigestFn) ctx.SubtleCrypto.prototype.digest = subtleDigestFn;
+    return ctx;
+  }
+  const collectOpts = {
+    expectedLanguagesError: "TypeError: Method get ArrayBuffer.prototype.byteLength called on incompatible receiver #<Object>",
+  };
+  const wrappedFetchCtx = makeBrowserCtx(function wrappedFetch() {}, null);
+  vm.runInContext(rtSrc, wrappedFetchCtx, { filename: "collector.js" });
+  const fetchRt = wrappedFetchCtx.RuntimeIntegrity.collect(collectOpts);
+  assert(fetchRt.probeGroups.network.includes("wrapped_fetch"), "expected wrapped_fetch finding");
+  assert.equal(fetchRt.probeGroups.native.length, 0);
+  assert(fetchRt.confidence_penalty >= 0.25 && fetchRt.confidence_penalty <= 0.35);
+  assert.equal(fetchRt.tampering_detected, false);
+  const fetchScored = computeScore({ ...adapted, runtime: fetchRt }, null, { sessionAgeMs: 1500 });
+  assert(fetchScored.score >= 0.70, `soft fetch wrapper should not hard-clamp legitimate APM users (${fetchScored.score})`);
+
+  const tamperedSubtleCtx = makeBrowserCtx(null, function fakeDigest() {});
+  vm.runInContext(rtSrc, tamperedSubtleCtx, { filename: "collector.js" });
+  const subtleRt = tamperedSubtleCtx.RuntimeIntegrity.collect(collectOpts);
+  assert(subtleRt.confidence_penalty >= 0.65);
+  assert.equal(subtleRt.tampering_detected, true);
+  const subtleScored = computeScore({ ...adapted, runtime: subtleRt }, null, { sessionAgeMs: 1500 });
+  assert(subtleScored.score <= 0.10, `expected SubtleCrypto hook hard clamp <= 0.10, got ${subtleScored.score}`);
 
   assert.equal(_scoreHardware(adapted.hardware), 1.0);
 }

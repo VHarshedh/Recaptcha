@@ -21,6 +21,10 @@ const ALLOWED_DETAIL_KEYS = new Set([
   "count",
   "windowMs",
   "threshold",
+  "fpHash",
+  "ja4Mismatch",
+  "http2Mismatch",
+  "asnRisk",
 ]);
 
 function sanitizeDetails(details) {

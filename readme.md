@@ -2,7 +2,9 @@
 
 A Node.js browser-signal scoring service with encrypted telemetry, proof of work, short-lived Ed25519 tokens, and a passkey verification path.
 
-Browser telemetry, `vmState`, ECDH/AES-GCM, PoW, and the visual CAPTCHA provide transport confidentiality, single-use session binding, and bot friction—not standalone human authentication. A capable or instrumented client can inspect and reproduce browser-side signals. Production authorization must rely on an independent `authorize(req, action)` policy or WebAuthn Passkeys (which verify possession of an enrolled credential with user verification, including synced passkeys).
+Browser telemetry, `vmState`, ECDH/AES-GCM, PoW, and the visual CAPTCHA provide transport confidentiality, single-use session binding, and bot friction—not standalone human authentication. A capable or instrumented client can inspect and reproduce browser-side signals. Under the OWASP/W3C threat model and IETF Privacy Pass / Private Access Tokens (RFC 9576–9578) architecture, cryptographic client attestation requires external platform/OS hardware Attesters rather than open JavaScript telemetry alone (and browser-wide Web Environment Integrity never shipped across open browsers). Production authorization must rely on an independent `authorize(req, action)` policy or WebAuthn Passkeys (which verify possession of an enrolled credential with user verification, including synced passkeys).
+
+Deploy first-party host pages with a strict nonce- or hash-based `Content-Security-Policy` (`script-src` disallowing unauthenticated inline script injection) and pinned Subresource Integrity (SRI) for static assets (note per-request `/collector.js` bundles are polymorphic and cannot use fixed SRI hashes) so untrusted scripts cannot hook `SubtleCrypto` or `window.fetch` prior to collector execution.
 
 ## Requirements
 

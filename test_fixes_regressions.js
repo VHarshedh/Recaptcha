@@ -33,6 +33,8 @@ const {
   testP3TimelinePlatformAndStubFonts,
   testP3RepeatedFingerprintAndIssuanceBurst,
 } = require("./tests/p3_adapted_regressions");
+const { testEdgeFingerprintHardening } = require("./tests/edge_fingerprint_hardening");
+const { runPasskeyHardwareTests } = require("./test_passkey_hardware");
 
 async function main() {
   await testFix1ModalUxAndMonotonicity();
@@ -58,6 +60,8 @@ async function main() {
   await testP3ProductionBoundaryRejectsAdaptedPayload();
   testP3TimelinePlatformAndStubFonts();
   await testP3RepeatedFingerprintAndIssuanceBurst();
+  await testEdgeFingerprintHardening();
+  await runPasskeyHardwareTests();
   console.log("All targeted regression checks for Fixes 1-5, Pass 2, and P0-P3 hardening passed");
 }
 

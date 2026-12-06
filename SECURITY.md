@@ -93,7 +93,7 @@ real-browser readability and flicker testing. Freezing the animation for reduced
 motion would leave an incomplete glyph, so this policy currently requires animation.
 Keyboard navigation
 and labels are provided, but there is no nonvisual equivalent for blind users.
-Host pages must permit blob workers via CSP and inline shadow-DOM styles.
+Host pages must permit blob workers via CSP and inline shadow-DOM styles, and should enforce strict `script-src` nonces/hashes (plus SRI for static scripts; `/collector.js` is polymorphic per request) to reduce the risk of in-page XSS hooks wrapping `SubtleCrypto` or `window.fetch` before collector startup. Client-side telemetry and runtime probes remain friction signals rather than cryptographic remote attestation: cross-browser client attestation without client-forging requires platform/OS hardware Attesters (such as IETF RFC 9576–9578 Private Access Tokens), which open browser runtimes lack natively after Web Environment Integrity stalled. Production security must therefore enforce independent server-side `authorize` policies or WebAuthn Passkeys.
 
 PoW now hashes the challenge, decimal nonce, and a versioned scratchpad-mixing
 suffix. A challenge-derived 64 KiB pad supplies 64 dependent reads per candidate.

@@ -23,10 +23,21 @@ function hasValidFontSample(sample) {
 
 function hasValidFontMeasurements(measurements) {
   if (!Array.isArray(measurements) || measurements.length === 0) return false;
-  return measurements.some((entry) =>
-    entry && typeof entry === "object" && NON_EMPTY_STR(entry.family) &&
-    Array.isArray(entry.samples) && entry.samples.some(hasValidFontSample)
-  );
+  return measurements.some((entry) => {
+    if (!entry || typeof entry !== "object" || !NON_EMPTY_STR(entry.family) || !Array.isArray(entry.samples)) {
+      return false;
+    }
+    let validCount = 0;
+    const fallbacks = new Set();
+    for (const sample of entry.samples) {
+      if (!hasValidFontSample(sample)) continue;
+      validCount++;
+      if (typeof sample.fallback === "string" && sample.fallback.trim()) {
+        fallbacks.add(sample.fallback.trim().toLowerCase());
+      }
+    }
+    return validCount >= 4 && fallbacks.has("monospace") && fallbacks.has("serif");
+  });
 }
 
 /**
@@ -119,6 +130,13 @@ function analyzeHardwareEvidence(hw) {
 
   if (hw.consistency === "discrepancies_observed") {
     penalty += 0.10;
+  }
+
+  if (hw.timing && typeof hw.timing === "object") {
+    if (!Number.isFinite(hw.timing.elapsedMs) || hw.timing.elapsedMs < 0) {
+      penalty += 0.15;
+      reasons.push("invalid_hardware_timing");
+    }
   }
 
   return { validProfile: true, penalty, reasons };

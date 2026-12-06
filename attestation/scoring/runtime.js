@@ -33,6 +33,10 @@ const RUNTIME_CODE_WEIGHTS = Object.freeze({
     broken_backref: 0.65,
     pdf_named_mismatch: 0.65,
   }),
+  network: Object.freeze({
+    wrapped_fetch: 0.25,
+    non_callable_fetch: 0.25,
+  }),
   "automation-stack": Object.freeze({
     automation_frame: 0.3,
   }),
@@ -61,6 +65,7 @@ const RUNTIME_GROUP_DEFAULT_WEIGHTS = Object.freeze({
   native: 0.65,
   receiver: 0.65,
   collections: 0.65,
+  network: 0.25,
   "automation-stack": 0.3,
   "automation-globals": 0.3,
   stack: 0.1,

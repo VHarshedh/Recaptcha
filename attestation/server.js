@@ -22,6 +22,7 @@ const { maskIP, getClientIP } = require("./ip_mask");
 const { publicKeyPem } = require("./keys");
 const { emitSecurityWarning } = require("./security_log");
 const { TelemetryMonitor } = require("./telemetry_monitor");
+const { parseEdgeFpSecret, verifyEdgeFingerprint, mergeEdgeHeaderCheck } = require("./header_check");
 const { createMiddleware, createDecryptHandler, SessionStore } = require("../compiler/middleware");
 
 const PORT = parseInt(process.argv[2], 10) || 3100;
@@ -34,9 +35,18 @@ function parsePositiveIntEnv(name, fallback) {
   return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : fallback;
 }
 
-function createServer({ sessionStore = new SessionStore(), allowInsecureDemo = false, logger = null, tokenIssuanceAlertPerMinute = parsePositiveIntEnv("ATTESTATION_ISSUANCE_ALERT_PER_MIN", 100), monitor = new TelemetryMonitor({ issuanceLimitPerMinute: tokenIssuanceAlertPerMinute }), adaptive = new AdaptiveChallenge(new SessionStore(10_000, 60_000), { allowInsecureDemo, logger, monitor }), allowedOrigins = process.env.ALLOWED_ORIGINS ? process.env.ALLOWED_ORIGINS.split(",").map(s => s.trim()) : [], rateLimit = {}, rateLimiter = new RateLimiter(rateLimit), passkeys = null } = {}) {
+function createServer({ sessionStore = new SessionStore(), allowInsecureDemo = false, logger = null, tokenIssuanceAlertPerMinute = parsePositiveIntEnv("ATTESTATION_ISSUANCE_ALERT_PER_MIN", 100), monitor = new TelemetryMonitor({ issuanceLimitPerMinute: tokenIssuanceAlertPerMinute }), adaptive = new AdaptiveChallenge(new SessionStore(10_000, 60_000), { allowInsecureDemo, logger, monitor }), allowedOrigins = process.env.ALLOWED_ORIGINS ? process.env.ALLOWED_ORIGINS.split(",").map(s => s.trim()) : [], rateLimit = {}, rateLimiter = new RateLimiter(rateLimit), passkeys = null, edgeFpSecret = undefined } = {}) {
 if (process.env.NODE_ENV === "production" && process.env.ATTESTATION_STATE_MODE !== "single-process" && !(sessionStore.distributed && adaptive.store.distributed && rateLimiter.distributed))
   throw new Error("Local state requires ATTESTATION_STATE_MODE=single-process; clustered deployment is unsupported");
+const configuredEdgeSecret = parseEdgeFpSecret(edgeFpSecret);
+if (configuredEdgeSecret && process.env.TRUST_PROXY !== "1") {
+  if (process.env.NODE_ENV === "production") {
+    throw new Error("edgeFpSecret / EDGE_FP_SECRET requires TRUST_PROXY=1 in production");
+  }
+  emitSecurityWarning(logger, "edge_fp_trust_proxy_disabled", {
+    reason: "edge_fp_secret_configured_without_trust_proxy",
+  });
+}
 const origins = new Set(allowedOrigins.map(value => { const origin = normalizeOrigin(value); if (!origin) throw new Error("invalid allowed origin"); return origin; }));
 const collectorMiddleware = createMiddleware({ attestEndpoint: "/attest", sessionStore });
 
@@ -113,7 +123,10 @@ function readBody(req, maxBytes = 65_536, timeoutMs = 10_000) {
 // POST /attest handler — mandatory ECDH decryption + server-verified PoW
 const handleAttest = createDecryptHandler(sessionStore, async (telemetry, req, res, headerCheck, session) => {
   const key = rateKey(req);
-  const result = await adaptive.assess(telemetry, req, headerCheck, session, await rateLimiter.penalty(key));
+  const effectiveHeaderCheck = (configuredEdgeSecret && process.env.TRUST_PROXY === "1")
+    ? mergeEdgeHeaderCheck(headerCheck, verifyEdgeFingerprint(req, configuredEdgeSecret))
+    : headerCheck;
+  const result = await adaptive.assess(telemetry, req, effectiveHeaderCheck, session, await rateLimiter.penalty(key));
   if (result.status === "passed") await rateLimiter.success(key);
   noteTokenIssuance(result, req);
   return json(res, 200, result);

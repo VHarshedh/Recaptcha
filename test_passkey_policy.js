@@ -3,6 +3,7 @@ const assert = require("node:assert/strict");
 const crypto = require("node:crypto");
 const { encodeCBOR } = require("@levischuck/tiny-cbor");
 const { Passkeys } = require("./attestation/passkeys");
+const { runPasskeyHardwareTests } = require("./test_passkey_hardware");
 const b64 = b => Buffer.from(b).toString("base64url");
 const entries = new Map();
 const store = {
@@ -72,5 +73,6 @@ async function authentication(credential, extra={}) {
     if (oldEnv === undefined) delete process.env.NODE_ENV; else process.env.NODE_ENV = oldEnv;
   }
   assert.equal(failures.length,0,failures.join("\n"));
+  await runPasskeyHardwareTests();
   console.log("Passkey ceremony, current-action policy and secure-origin regressions passed");
 })().catch(error=>{console.error(error);process.exitCode=1;});

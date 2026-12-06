@@ -63,6 +63,10 @@ module.exports = {
   // Header & client consistency check
   extractHeaderProfile: headerCheck.extractHeaderProfile,
   verifyHeaderConsistency: headerCheck.verifyHeaderConsistency,
+  parseEdgeFpSecret: headerCheck.parseEdgeFpSecret,
+  signEdgeFingerprint: headerCheck.signEdgeFingerprint,
+  verifyEdgeFingerprint: headerCheck.verifyEdgeFingerprint,
+  mergeEdgeHeaderCheck: headerCheck.mergeEdgeHeaderCheck,
 
   // Visual captcha generator
   visualCaptcha: {

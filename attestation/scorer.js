@@ -47,8 +47,14 @@ function estimateTypingSpanMs(kinematics) {
 function hasContradictoryKinematicsCounts(kinematics) {
   if (!kinematics || typeof kinematics !== "object") return false;
   const counts = kinematics.eventCounts;
+  if (!counts || typeof counts !== "object") return false;
+  if (Number.isSafeInteger(counts.mousemove) && counts.mousemove >= 0 &&
+      Number.isSafeInteger(kinematics.mouse?.pointCount) &&
+      kinematics.mouse.pointCount > counts.mousemove) {
+    return true;
+  }
   const typing = kinematics.typing;
-  if (!counts || typeof counts !== "object" || !typing || typeof typing !== "object") return false;
+  if (!typing || typeof typing !== "object") return false;
   const keydown = Number.isSafeInteger(counts.keydown) && counts.keydown > 0 ? counts.keydown : 0;
   const keyup = Number.isSafeInteger(counts.keyup) && counts.keyup > 0 ? counts.keyup : 0;
   const maxKeyEvents = Math.max(keydown, keyup);
@@ -144,13 +150,23 @@ function computeScore(payload, headerCheck, context = {}) {
     clamped = true;
     clampReason = "sustained pointer coordinate inconsistencies";
   }
+  const edgeCheck = headerCheck?.edge && typeof headerCheck.edge === "object" ? headerCheck.edge : null;
   if (headerCheck) {
     breakdown.headers = headerCheck;
     score *= 1 - clamp01(headerCheck.penalty);
     if (headerCheck.penalty >= 0.5) {
       score = Math.min(score, 0.1);
       clamped = true;
-      clampReason = "HTTP/browser consistency failure";
+      clampReason = edgeCheck && edgeCheck.valid === false
+        ? `edge fingerprint mismatch (${edgeCheck.reason || "invalid"})`
+        : "HTTP/browser consistency failure";
+    }
+  }
+  if (edgeCheck && edgeCheck.valid === false) {
+    if (score > 0.1) score = 0.1;
+    clamped = true;
+    if (!clampReason || clampReason === "HTTP/browser consistency failure") {
+      clampReason = `edge fingerprint mismatch (${edgeCheck.reason || "invalid"})`;
     }
   }
 
@@ -221,6 +237,18 @@ function computeScore(payload, headerCheck, context = {}) {
       powDurationMs: timeline.powDurationMs,
       typingSpanMs: Math.round(timeline.typingSpanMs),
       reasons: timeline.reasons,
+      score,
+    }));
+  }
+  if (edgeCheck && (edgeCheck.valid === false || edgeCheck.ja4Mismatch || edgeCheck.http2Mismatch)) {
+    securityEvents.push(emitSecurityWarning(logger, "edge_fingerprint_mismatch", {
+      subnet,
+      action,
+      reason: edgeCheck.reason || "edge_fingerprint_invalid",
+      ja4Mismatch: Boolean(edgeCheck.ja4Mismatch),
+      http2Mismatch: Boolean(edgeCheck.http2Mismatch),
+      asnRisk: Number.isFinite(edgeCheck.asnRisk) ? edgeCheck.asnRisk : undefined,
+      fpHash: typeof edgeCheck.fpHash === "string" ? edgeCheck.fpHash : undefined,
       score,
     }));
   }

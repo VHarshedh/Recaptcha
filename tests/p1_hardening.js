@@ -73,6 +73,13 @@ function makeModalVm() {
   };
 }
 
+const VALID_FONT_SAMPLES = [
+  { text: "mmmmWWWWiiiIl1 0123456789", fallback: "monospace", baseline: { width: 100, inkWidth: 98 }, target: { width: 104, inkWidth: 102 } },
+  { text: "mmmmWWWWiiiIl1 0123456789", fallback: "serif", baseline: { width: 96, inkWidth: 94 }, target: { width: 102, inkWidth: 100 } },
+  { text: "Hamburgefontsiv AV fi ffi", fallback: "monospace", baseline: { width: 140, inkWidth: 138 }, target: { width: 144, inkWidth: 142 } },
+  { text: "Hamburgefontsiv AV fi ffi", fallback: "serif", baseline: { width: 135, inkWidth: 133 }, target: { width: 141, inkWidth: 139 } },
+];
+
 async function testP1ProbeCoverageAndHardwareValidation() {
   // 1a. Empty or unknown runtime probeGroups capped <= 0.40 instead of 1.0.
   assert(_scoreRuntime({ confidence_penalty: 0, probeGroups: {} }) <= 0.40);
@@ -102,7 +109,7 @@ async function testP1ProbeCoverageAndHardwareValidation() {
     profile: { hardwareConcurrency: 8 },
     webgl: { status: "ok", vendor: "", renderer: "" },
     audio: { status: "ok", sampleCount: 500, rms: 0.25, sumFloat64Hex: "3ff0000000000000" },
-    fonts: { status: "ok", measurements: [{ family: "system-ui", samples: [{ width: 100, inkWidth: 98 }] }] },
+    fonts: { status: "ok", measurements: [{ family: "system-ui", samples: VALID_FONT_SAMPLES }] },
   });
   assert(emptyWebglScore <= 0.75, `expected empty webgl vendor/renderer penalty, got ${emptyWebglScore}`);
 
@@ -111,7 +118,7 @@ async function testP1ProbeCoverageAndHardwareValidation() {
     profile: { hardwareConcurrency: 8 },
     webgl: { status: "ok", vendor: "Google", renderer: "ANGLE" },
     audio: { status: "ok", sampleCount: 500, rms: 0.25, sumFloat64Hex: "3ff0000000000000" },
-    fonts: { status: "ok", measurements: [{ family: "system-ui", samples: [{ width: 100, inkWidth: 98 }] }] },
+    fonts: { status: "ok", measurements: [{ family: "system-ui", samples: VALID_FONT_SAMPLES }] },
   });
   assert.equal(validFullHw, 1.0);
 }
@@ -196,10 +203,10 @@ async function testP1WallClockTimelineAndSimForgedProfile() {
       profile: { hardwareConcurrency: 8 },
       webgl: { status: "ok", vendor: "Google", renderer: "ANGLE" },
       audio: { status: "ok", sampleCount: 500, rms: 0.25, sumFloat64Hex: "3ff0000000000000" },
-      fonts: { status: "ok", measurements: [{ family: "system-ui", samples: [{ width: 100, inkWidth: 98 }] }] },
+      fonts: { status: "ok", measurements: [{ family: "system-ui", samples: VALID_FONT_SAMPLES }] },
     },
     kinematics: {
-      eventCounts: { mousemove: 12 },
+      eventCounts: { mousemove: 20 },
       mouse: { pointCount: 15, entropyRatio: 0.9 },
     },
     pow: { serverVerified: true, durationMs: 1200 },
