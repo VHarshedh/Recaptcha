@@ -33,7 +33,7 @@ function encryptRendering(instructions, session) {
 class AdaptiveChallenge {
   constructor(store, { secret = crypto.randomBytes(32), authorize = null, authBypass = null, allowInsecureDemo = false, visualFactory = generateVisual,
     powFactory = difficulty => ({ ...generateChallenge(), difficulty }) } = {}) {
-    if ((process.env.NODE_ENV === "production" || !allowInsecureDemo) &&
+    if ((process.env.NODE_ENV === "production" || allowInsecureDemo !== true) &&
         typeof authorize !== "function" && typeof authBypass !== "function")
       throw new Error("Production requires a server-side authorization policy independent of client telemetry");
     this.authorize = authorize;
@@ -50,17 +50,18 @@ class AdaptiveChallenge {
     const profile = extractHeaderProfile(req);
     const origin = profile.origin;
     const host = profile.host;
+    const isDemo = !(this.authorize || this.authBypass);
     // Independent auth bypass (e.g., already-verified passkey/session policy)
     // is separated from telemetry-scored attestation and adaptive step-up.
     if (this.authBypass && await this.authBypass(req, action) === true) {
       return { status: "passed", score: 0.70,
-        ...issueToken({ score: 0.70, action, ipSubnet, origin, host }) };
+        ...issueToken({ demo: isDemo, score: 0.70, action, ipSubnet, origin, host }) };
     }
     if (this.authorize && await this.authorize(req, action) !== true)
       return { status: "failed", error: "Independent verification required" };
     const result = computeScore(telemetry, headerCheck);
     if (reputationPenalty > 0) result.score = Math.min(0.30, Math.max(0, result.score - reputationPenalty));
-    if (result.score >= 0.70) return { status: "passed", ...result, ...issueToken({ score: result.score, action, ipSubnet, origin, host }) };
+    if (result.score >= 0.70) return { status: "passed", ...result, ...issueToken({ demo: isDemo, score: result.score, action, ipSubnet, origin, host }) };
     const challengeId = crypto.randomBytes(16).toString("hex");
     const status = result.score < 0.35 ? "step_up_visual" : "step_up_pow";
     const pow = this.powFactory(reputationPenalty > 0 ? 22 : difficultyForScore(result.score));
@@ -106,7 +107,7 @@ class AdaptiveChallenge {
       throw new Error("Independent verification required");
     // A step-up is a policy override, not evidence that passive telemetry improved.
     return { status: "passed", passiveScore: claims.score, score: 0.70,
-      ...issueToken({ score: 0.70, action: claims.action, ipSubnet: claims.ipSubnet, origin: claims.origin, host: claims.host }) };
+      ...issueToken({ demo: !(this.authorize || this.authBypass), score: 0.70, action: claims.action, ipSubnet: claims.ipSubnet, origin: claims.origin, host: claims.host }) };
   }
 }
 

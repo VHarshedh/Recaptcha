@@ -91,7 +91,7 @@ Registration tickets and challenges are single-use. Credentials currently expire
 
 ## Token policy and proxies
 
-`verifyToken` is synchronous and uses a process-local nonce cache. In production it requires an explicit `ATTESTATION_STATE_MODE=single-process`; all token consumption must then occur in that process. For multiple instances, use `verifyTokenAsync` with shared `nonceStore`, or pass `nonceStore` to `attestationMiddleware`.
+`verifyToken` is synchronous and uses a process-local nonce cache. In production it requires an explicit `ATTESTATION_STATE_MODE=single-process`; issuance and consumption must then occur in that same process. Signed tokens carry a random per-process `instance` identity. Restarting invalidates outstanding local tokens, so a lost in-memory nonce cache cannot admit them again. For multiple instances, use `verifyTokenAsync` with shared `nonceStore`, or pass `nonceStore` to `attestationMiddleware`.
 
 Middleware requires explicit canonical `origin` and `host` configuration, for example `attestationMiddleware({ action: "login", origin: "https://example.com", host: "https://example.com" })`. These must come from trusted application configuration, never request headers. Local replay storage rejects new claims at 100,000 live entries without evicting used nonces. Tokens larger than 8 KiB are rejected before parsing. Run `node test_boundary_security.js` for these regression checks.
 
@@ -118,3 +118,151 @@ Local rate limits and session stores reject new identities/sessions when full in
 Encrypted submissions require canonical base64, P-256 keys and 12-byte IVs. Missing hardware evidence earns no hardware credit, malformed telemetry fails scoring, and client timing earns no PoW bonus. Passkey-issued CAPTCHA tokens establish a verification event, not the application account identity or permission to access it.
 
 Validation: `npm test`, `npm run test:passkeys`, and `npm run test:report`. Run `npm run test:redis` with `TEST_REDIS_URL` pointing to a dedicated instance before deploying Redis changes.
+
+## Redis state security migration
+
+Encrypted Redis records are now authenticated against their full storage key
+(including namespace). Copying ciphertext between keys or namespaces is rejected.
+This closes a record-substitution weakness for an attacker with Redis write
+access; it does not protect against deletion, rollback at the same key, or a
+compromised Redis server. Keep Redis isolated and access-controlled.
+
+Credential counter updates now preserve the original expiration instead of
+renewing enrollment for another year on every authentication. Explicit TTLs
+passed to `RedisState.update` still replace the expiration.
+
+Existing encrypted records are incompatible with this change. Do not mix old
+and new instances against the same state. Before deployment, stop issuers and
+verifiers and drain outstanding tokens and challenges. Plan an offline migration
+of trusted credentials to the new authenticated format while preserving their
+remaining TTL, or require trusted re-enrollment. Never add a fallback that accepts
+unbound ciphertext. Keep replay state until all previously issued tokens expire;
+do not flush a live Redis database. Back up state before migration.
+
+Run `TEST_REDIS_URL=<dedicated-test-instance> npm run test:redis` to exercise
+cross-client atomic operations, record substitution rejection, and expiration
+preservation against a real Redis server.
+
+## Passkey relying-party isolation migration
+
+Passkey tickets, challenges and credentials now use a `passkeys:v2:` namespace
+scoped to both the configured relying-party ID and exact origin. Replicas with
+identical configuration share state; different origins (including ports) do not.
+Previously, a software authenticator enrolled on one site could authenticate on
+another site sharing the same store, and enrollment tickets could cross sites.
+The server now enforces isolation independently of browser/authenticator behavior.
+
+Existing passkey records are not automatically adopted. Before deploying, stop
+old issuers, drain pending challenges and tokens, and either require trusted
+re-enrollment or migrate records offline using independently verified ownership
+of each credential. Legacy records do not contain sufficient relying-party
+metadata to infer ownership safely. Do not copy every credential into every new
+namespace or fall back to the old global keys. Coordinate this with the encrypted
+Redis state migration above and preserve remaining credential TTLs.
+
+`npm run test:passkeys` checks a real signed cross-relying-party authentication
+attempt, enrollment-ticket isolation, exact-origin separation, and same-site
+replica interoperability, in addition to the normal WebAuthn flow.
+
+## Explicit passkey ceremony policy
+
+The passkey service accepts same-origin ceremonies only. Registration and
+assertion client data with `crossOrigin: true`, a non-boolean cross-origin value,
+or a `topOrigin` field are rejected. Missing `crossOrigin` remains supported for
+older clients; explicit `false` is accepted. This intentionally excludes
+cross-origin iframe integrations. Client data is still verified cryptographically
+by SimpleWebAuthn; these checks add policy and do not replace signature checks.
+
+Actions must be a nonempty array of nonempty strings (at most 128 characters).
+Authentication checks the current allowed-action set when verifying a pending
+challenge and again before issuing a token. Removing an action blocks outstanding
+challenges on that instance; deploy policy changes consistently across replicas.
+Previously issued tokens remain valid until expiry unless the relying application
+rejects that action itself.
+
+Configured origins require HTTPS. Non-production development may use HTTP on
+`localhost`, `127.0.0.1`, or `[::1]`. Configure a trusted TLS-terminating proxy using
+the proxy guidance above. The tests cover insecure-origin rejection, valid local
+development, signed cross-origin responses, and removal of an in-flight action.
+
+These controls do not prove humanity or prevent an enrolled account from using
+automation. Trusted enrollment, account authorization/revocation, application
+session security, and distributed abuse limits remain deployment responsibilities.
+
+## Puzzle work gate and demo-token isolation
+
+`POST /attest` now requires a valid, fresh solution to its own server-issued
+initial PoW before invoking scoring or generating a visual/PoW step-up. Missing,
+wrong, expired, or unrelated work receives HTTP 403 and consumes the session.
+Client-reported difficulty and `serverVerified` flags cannot satisfy this gate.
+This adds a work cost; it does not make the public puzzle impossible for bots.
+
+All newly issued tokens carry a signed boolean `demo` claim. Adaptive issuance
+without an independent authorization callback marks tokens `demo: true`, including
+high-telemetry scores and successful visual/PoW challenges. Normal verification,
+shared-store verification and relying-party middleware reject these tokens.
+Explicit `allowInsecureDemo: true` on the direct verifier permits local testing
+only; production verification always rejects demo tokens. Do not use that test
+option for protected application routes. Demo mode must be enabled with the
+boolean `true`, not a truthy configuration string.
+
+Tokens missing the new claim are rejected, since old tokens cannot distinguish
+puzzle-only issuance from independent authorization. Coordinate issuer/verifier
+upgrades: stop old issuance, drain outstanding tokens (maximum 60-second TTL plus
+5 seconds of verifier skew), then switch all replicas together. Clients with
+outstanding tokens must obtain new ones. Custom issuers calling `issueToken`
+remain trusted server code and must only issue `demo: false` after independent
+verification; never expose issuance options to request bodies.
+
+The static glyph font can still be learned by OCR, and the public PoW algorithm
+can be optimized. Encryption delivers the image to the client and does not hide
+it from that client. Typing timings, `isTrusted` summaries, and telemetry are
+client-controlled evidence. Successful puzzle solving therefore cannot replace
+trusted enrollment, passkey verification, or application authorization. This
+change deliberately avoids increasing visual distortion or CPU cost without
+measured human usability and bot-resistance evidence.
+
+## Token parser and mapped-address hardening
+
+Malformed token headers are rejected without coercing untrusted algorithm values
+to strings. This prevents an object-valued `alg` from throwing through the
+verification API or middleware. All three token segments must use canonical,
+unpadded base64url. Tokens with whitespace, ignored punctuation, padding, or
+noncanonical trailing bits are rejected; tokens produced by `issueToken` already
+use the required encoding.
+
+Hexadecimal IPv4-mapped IPv6 addresses (for example `::ffff:c000:201`) now map to
+the corresponding IPv4 /24 (`192.0.2.0/24`), matching dotted mapped addresses.
+Previously these hex addresses all shared the IPv6 zero-prefix /48, allowing
+cross-network token acceptance when that address format reached the issuer and
+verifier. Existing tokens bound to that incorrect subnet are rejected and clients
+must obtain fresh tokens. Native IPv6 retains its /48 policy.
+
+## Restart and IP-identity migration
+
+Production synchronous verification now accepts only tokens issued by the same
+process. Separate issuer/verifier processes must use `verifyTokenAsync` with one
+retained shared nonce store (or middleware configured with that store), including
+when `ATTESTATION_STATE_MODE=single-process` was previously used. Shared replay
+storage must retain its contents for the complete token validity period; deleting
+or restoring an older replay database can still permit replay. Do not mix local
+and shared verification for the same protected operation.
+
+During upgrade, tokens without a matching process identity are rejected by local
+production verification. Clients must obtain new tokens. Restarted instances must
+not restore a previous process identity from configuration or disk. Shared-store
+verification continues to accept tokens from other issuer processes.
+
+`getClientIP` now canonicalizes both socket and trusted forwarded addresses:
+IPv4-mapped IPv6 becomes dotted IPv4, and native IPv6 becomes eight lowercase
+hexadecimal groups. Valid mixed IPv4/IPv6 notation is supported. Present malformed
+trusted forwarding headers yield `unknown` instead of the proxy's IP. Token
+verification rejects that identity; fix proxy formatting rather than relying on
+fallback. Pending challenges may need restarting during a rolling upgrade because
+stored request identities use the old format. Rate-limit and session-quota keys
+also change for previously noncanonical addresses; deploy consistently across
+replicas. IP parsing rejects ambiguous leading-zero IPv4 and invalid scoped forms.
+
+Run `node test_restart_binding.js` for independent production verifier-process
+checks, and `node test_ip_identity.js` for canonical rate/quota identities and
+forwarded-address handling. Both suites also run under `npm test`.
