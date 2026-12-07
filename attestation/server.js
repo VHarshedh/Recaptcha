@@ -22,18 +22,12 @@ const { maskIP, getClientIP } = require("./ip_mask");
 const { publicKeyPem } = require("./keys");
 const { emitSecurityWarning } = require("./security_log");
 const { TelemetryMonitor } = require("./telemetry_monitor");
-const { parseEdgeFpSecret, verifyEdgeFingerprint, mergeEdgeHeaderCheck } = require("./header_check");
+const { parseEdgeFpSecret, verifyEdgeFingerprint, mergeEdgeHeaderCheck } = require("./edge_fingerprint");
+const { parsePositiveIntEnv, readBody, json, handleBodyLimitError } = require("./http_utils");
 const { createMiddleware, createDecryptHandler, SessionStore } = require("../compiler/middleware");
 
 const PORT = parseInt(process.argv[2], 10) || 3100;
 const rateKey = (req) => maskIP(getClientIP(req));
-
-function parsePositiveIntEnv(name, fallback) {
-  const raw = process.env[name];
-  if (raw === undefined || raw === "") return fallback;
-  const parsed = Number.parseInt(raw, 10);
-  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : fallback;
-}
 
 function createServer({ sessionStore = new SessionStore(), allowInsecureDemo = false, logger = null, tokenIssuanceAlertPerMinute = parsePositiveIntEnv("ATTESTATION_ISSUANCE_ALERT_PER_MIN", 100), monitor = new TelemetryMonitor({ issuanceLimitPerMinute: tokenIssuanceAlertPerMinute }), adaptive = new AdaptiveChallenge(new SessionStore(10_000, 60_000), { allowInsecureDemo, logger, monitor }), allowedOrigins = process.env.ALLOWED_ORIGINS ? process.env.ALLOWED_ORIGINS.split(",").map(s => s.trim()) : [], rateLimit = {}, rateLimiter = new RateLimiter(rateLimit), passkeys = null, edgeFpSecret = undefined } = {}) {
 if (process.env.NODE_ENV === "production" && process.env.ATTESTATION_STATE_MODE !== "single-process" && !(sessionStore.distributed && adaptive.store.distributed && rateLimiter.distributed))
@@ -61,59 +55,6 @@ function noteTokenIssuance(result, req) {
       windowMs: stats.windowMs,
     });
   }
-}
-
-/* ------------------------------------------------------------------ */
-/*  Safe IP extraction (Vuln 5 fix)                                    */
-/* ------------------------------------------------------------------ */
-
-/* ------------------------------------------------------------------ */
-/*  Request body parser (JSON, capped at 64 KB)                        */
-/* ------------------------------------------------------------------ */
-
-function readBody(req, maxBytes = 65_536, timeoutMs = 10_000) {
-  return new Promise((resolve, reject) => {
-    const chunks = [];
-    let size = 0;
-    let settled = false;
-    let timer = null;
-    const cleanup = () => {
-      if (timer) { clearTimeout(timer); timer = null; }
-      req.removeListener("data", onData);
-      req.removeListener("end", onEnd);
-      req.removeListener("error", onError);
-      req.removeListener("close", onClose);
-    };
-    const finish = (err, buf) => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      if (err) reject(err);
-      else resolve(buf);
-    };
-    const onData = (chunk) => {
-      size += chunk.length;
-      if (size > maxBytes) {
-        req.pause();
-        finish(Object.assign(new Error("payload too large"), { status: 413 }));
-      } else {
-        chunks.push(chunk);
-      }
-    };
-    const onEnd = () => finish(null, Buffer.concat(chunks));
-    const onError = (err) => finish(err);
-    const onClose = () => {
-      if (!settled) finish(new Error("request aborted"));
-    };
-    timer = setTimeout(() => {
-      req.pause();
-      finish(Object.assign(new Error("request body timeout"), { status: 408 }));
-    }, timeoutMs);
-    req.on("data", onData);
-    req.on("end", onEnd);
-    req.on("error", onError);
-    req.on("close", onClose);
-  });
 }
 
 /* ------------------------------------------------------------------ */
@@ -148,11 +89,7 @@ async function handleChallenge(req, res) {
   } catch (err) {
     await rateLimiter.failure(key);
     if (res.writableEnded) return;
-    if (err && (err.status === 413 || err.status === 408)) {
-      res.setHeader("Connection", "close");
-      res.once("finish", () => req.destroy());
-      return json(res, err.status, { status: "failed", error: err.status === 413 ? "Payload too large" : "Request body timeout" });
-    }
+    if (handleBodyLimitError(req, res, err, { status: "failed" })) return;
     return json(res, 403, { status: "failed", error: "Challenge failed or expired. Start again." });
   }
 }
@@ -219,11 +156,7 @@ const server = http.createServer(async (req, res) => {
       catch (err) {
         await rateLimiter.failure(rateKey(req));
         if (res.writableEnded) return;
-        if (err && (err.status === 413 || err.status === 408)) {
-          res.setHeader("Connection", "close");
-          res.once("finish", () => req.destroy());
-          return json(res, err.status, { error: err.status === 413 ? "Payload too large" : "Request body timeout" });
-        }
+        if (handleBodyLimitError(req, res, err)) return;
         return json(res,403,{error:"Passkey request failed"});
       }
     }
@@ -261,17 +194,3 @@ if (require.main === module) {
   createServer({ allowInsecureDemo: true }).listen(PORT, () => console.log(`[attestation] listening on :${PORT}`));
 }
 module.exports = { createServer };
-
-/* ------------------------------------------------------------------ */
-/*  Helpers                                                            */
-/* ------------------------------------------------------------------ */
-
-function json(res, status, body) {
-  const payload = JSON.stringify(body);
-  res.writeHead(status, {
-    "Cache-Control": "no-store",
-    "Content-Type": "application/json",
-    "Content-Length": Buffer.byteLength(payload),
-  });
-  res.end(payload);
-}

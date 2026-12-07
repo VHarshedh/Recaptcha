@@ -1,20 +1,14 @@
 # edge-proxy (Go Stdlib TLS & JA4 Edge Sidecar)
 
-Zero-dependency Go TLS-terminating reverse proxy placed in front of `attestation/server.js`.
+Zero-dependency Go standard-library TLS-terminating reverse proxy placed in front of `attestation/server.js`.
 
-## Architecture
+## Architecture & Files
 
-1. **Raw TLS `ClientHello` Inspection (`ja4.go`)**:
-   - `peekListener` / `peekConn` reads the initial TLS record (`5`-byte header + body, capped at `16 KiB` with a `5s` read deadline) and replays those bytes unmodified to `crypto/tls`.
-   - Non-TLS or oversized record headers replay immediately without stalling for the read deadline.
-   - Extracts TLS version (`supported_versions` `0x002b`), SNI presence (`0x0000`), cipher suites, extensions, ALPN (`0x0010`), and TLS GREASE markers (`(v & 0x0f0f) == 0x0a0a`), producing a normalized JA4 string and 16-hex-char `fpHash`.
-   - Binds per-connection `ClientHelloInfo` to request contexts via `http.Server.ConnContext`.
-
-2. **Sanitization & `X-Edge-FP` Signing (`main.go`)**:
-   - Strips incoming `X-Edge-FP`, `X-Forwarded-For`, `X-Forwarded-Proto`, and `X-Forwarded-Host`.
-   - Preserves original `Host`, sets `X-Forwarded-For` from the real peer socket IP (`net.SplitHostPort(RemoteAddr)`), and sets `X-Forwarded-Proto: https`.
-   - Flags `ja4Mismatch` when Blink/Safari UAs omit TLS GREASE or `ClientHello` fails to parse, and `http2Mismatch` when modern browser UAs negotiate `HTTP/1.1` or omit `h2` ALPN.
-   - Signs `{ ts, ja4Mismatch, http2Mismatch, asnRisk, fpHash }` as `base64url(json).base64url(hmacSha256)` matching Node's `attestation/header_check.js`.
+- **[peek.go](peek.go)**: `peekListener` and `peekConn` read the initial TLS record (`5`-byte header + body, capped at `16384` bytes with a `5s` read deadline) via `io.ReadFull`, replay bytes unmodified to `crypto/tls`, fast-replay non-TLS or oversized headers without stalling, and bind `ClientHelloInfo` to request contexts via `http.Server.ConnContext`.
+- **[ja4.go](ja4.go)**: Bounds-checked `ParseClientHello` extracting TLS version (`supported_versions` `0x002b`), SNI (`0x0000`), cipher suites, extensions, ALPN (`0x0010`), and TLS GREASE (`(v & 0x0f0f) == 0x0a0a`) into a normalized JA4 string and 16-hex-char `fpHash`.
+- **[proxy.go](proxy.go)**: Validates env config, strips incoming `X-Edge-FP`, `X-Forwarded-For`, `X-Forwarded-Proto`, and `X-Forwarded-Host`, preserves `Host`, sets `X-Forwarded-For` (`net.SplitHostPort(RemoteAddr)`) and `X-Forwarded-Proto: https`, checks Chrome/Safari GREASE and HTTP/2 negotiation, and signs `{ ts, ja4Mismatch, http2Mismatch, asnRisk, fpHash }` as unpadded `base64url(json).base64url(hmacSha256)` matching `attestation/edge_fingerprint.js`.
+- **[main.go](main.go)**: TCP/TLS listener entrypoint (`TLS 1.2+`, `NextProtos: ["h2", "http/1.1"]`, `ReadHeaderTimeout: 10s`, `ReadTimeout: 15s`, `WriteTimeout: 30s`, `IdleTimeout: 60s`).
+- **[ja4_test.go](ja4_test.go)**: Unit tests, `peekConn` replay/non-TLS deadline tests, live TLS/HTTP2 proxy tests, and cross-language Node `verifyEdgeFingerprint()` parity tests.
 
 ## Environment Variables
 
@@ -27,12 +21,8 @@ Zero-dependency Go TLS-terminating reverse proxy placed in front of `attestation
 ## Deployment & Tests
 
 ```sh
-# Run Go unit and HTTP/2 + Node-parity tests
 cd edge-proxy
 go test -v ./...
 ```
 
-Before starting `docker compose up`, provision:
-1. Shared `EDGE_FP_SECRET` (32 random bytes in hex or base64).
-2. TLS keypair in `./certs/tls.crt` and `./certs/tls.key`.
-3. Ed25519 signing identity in `./secrets/attestation_key.json` (`privateKeyDer` PKCS#8 base64), plus your production `authorize` / Passkeys entrypoint module (`attestation/server.js` fails closed in `NODE_ENV=production` without an explicit authorization policy).
+For Docker Compose deployment (`docker-compose.yml`), see [Deployment Guide](../docs/deployment.md).

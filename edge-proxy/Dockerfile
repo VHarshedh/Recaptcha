@@ -2,7 +2,7 @@
 FROM golang:1.22-alpine AS builder
 
 WORKDIR /src
-COPY go.mod main.go ja4.go ./
+COPY go.mod peek.go ja4.go proxy.go main.go ./
 RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/edge-proxy .
 
 FROM scratch

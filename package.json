@@ -19,6 +19,7 @@
     "kinematics.js",
     "pow_client.js",
     "pow_inline.js",
+    "docs/",
     "readme.md",
     "SECURITY.md",
     "!edge-proxy/",
