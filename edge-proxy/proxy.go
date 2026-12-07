@@ -102,10 +102,10 @@ func evaluateMismatches(ua string, protoMajor int, info ClientHelloInfo) (ja4Mis
 	claimsBlinkOrSafari := strings.Contains(ua, "Chrome/") || strings.Contains(ua, "Safari/")
 	claimsModernBrowser := claimsBlinkOrSafari || strings.Contains(ua, "Firefox/")
 
-	if !info.Parsed || (claimsBlinkOrSafari && !info.HasGREASE) {
+	if !info.Parsed || !claimsModernBrowser || (claimsBlinkOrSafari && !info.HasGREASE) {
 		ja4Mismatch = true
 	}
-	if claimsModernBrowser && (protoMajor < 2 || !info.Parsed || !info.SupportsH2) {
+	if protoMajor < 2 || !info.Parsed || !info.SupportsH2 {
 		http2Mismatch = true
 	}
 	return ja4Mismatch, http2Mismatch

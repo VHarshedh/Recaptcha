@@ -8,6 +8,7 @@ const { encodeCBOR } = require("@levischuck/tiny-cbor");
 require("@simplewebauthn/server");
 const x509 = require("@peculiar/x509");
 const { Passkeys } = require("./attestation/passkeys");
+const { verifyHardwareAttestation } = require("./attestation/passkey_attestation");
 const { verifyToken } = require("./attestation/verifier");
 
 x509.cryptoProvider.set(crypto.webcrypto);
@@ -243,6 +244,18 @@ async function runPasskeyHardwareTests() {
   assert.throws(() => new Passkeys({ store: createMemoryStore(), rpID, origin, allowedAaguids: ["not-a-uuid"] }), /configuration/);
   assert.throws(() => new Passkeys({ store: createMemoryStore(), rpID, origin, trustedAttestationRootsPem: [] }), /configuration/);
   assert.throws(() => new Passkeys({ store: createMemoryStore(), rpID, origin, trustedAttestationRootsPem: ["not-pem"] }), /configuration/);
+  assert.throws(
+    () => new Passkeys({ store: createMemoryStore(), rpID, origin, requireHardwareBound: true }),
+    /trustedAttestationRootsPem/
+  );
+  assert.throws(
+    () =>
+      verifyHardwareAttestation(
+        { credentialDeviceType: "singleDevice", credentialBackedUp: false, fmt: "packed" },
+        { requireHardwareBound: true, trustedAttestationRoots: null }
+      ),
+    /trustedAttestationRoots/
+  );
 
   // 3. Hardware-bound service requests direct attestation and rejects virtual / synced / untrusted registrations
   const hwService = new Passkeys({

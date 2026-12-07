@@ -60,7 +60,7 @@ function analyzeTimeline(payload, sessionAgeMs) {
   if (sessionAgeMs < 200 && totalInteractions >= 10) reasons.push("burst_gte_10_under_200ms");
   if (sessionAgeMs < 250 && totalInteractions >= 20) reasons.push("burst_gte_20_under_250ms");
   if (powDurationMs > sessionAgeMs + slackMs) reasons.push("pow_duration_exceeds_session_age");
-  if (typingSpanMs > 0 && (typingSpanMs > sessionAgeMs + slackMs || sessionAgeMs < typingSpanMs - slackMs)) {
+  if (typingSpanMs > 0 && typingSpanMs > sessionAgeMs + slackMs) {
     reasons.push("typing_duration_exceeds_session_age");
   }
   return { sessionAgeMs, totalInteractions, powDurationMs, typingSpanMs, reasons };

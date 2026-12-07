@@ -122,6 +122,9 @@ function verifyHardwareAttestation(
   { requireHardwareBound = false, allowedAaguids = null, trustedAttestationRoots = null } = {}
 ) {
   if (requireHardwareBound) {
+    if (trustedAttestationRoots === null) {
+      throw new Error("Hardware-bound registration requires trustedAttestationRoots");
+    }
     if (info.credentialDeviceType !== "singleDevice" || info.credentialBackedUp === true) {
       throw new Error("Synced or backup-eligible passkeys are not permitted");
     }

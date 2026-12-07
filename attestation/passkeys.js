@@ -28,6 +28,9 @@ class Passkeys {
       throw new Error("Invalid passkey configuration");
     const normalizedAaguids = normalizeAllowedAaguids(allowedAaguids);
     const parsedRoots = parseTrustedAttestationRoots(trustedAttestationRootsPem);
+    if (requireHardwareBound && parsedRoots === null) {
+      throw new Error("Hardware-bound passkeys require trustedAttestationRootsPem");
+    }
     const url = new URL(origin);
     const localDevelopment = process.env.NODE_ENV !== "production" &&
       ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);

@@ -454,6 +454,17 @@ func TestReverseProxySanitizationSigningAndNodeParity(t *testing.T) {
 	gotChromeFake := <-captured
 	verifyWithNodeHeaderCheck(t, gotChromeFake.XEdgeFP, secretHex, false, true, true)
 
+	// Non-browser UA over HTTP/1.1 without GREASE must also fail closed (no --profile bot evasion)
+	botH1Req, _ := http.NewRequest(http.MethodGet, "https://"+rawLn.Addr().String()+"/health", nil)
+	botH1Req.Header.Set("User-Agent", "Mozilla/5.0 (compatible; AttestationProbe/1.0; +https://example.invalid/bot)")
+	botH1Resp, err := h1Client.Do(botH1Req)
+	if err != nil {
+		t.Fatalf("HTTPS bot HTTP/1.1 client failed: %v", err)
+	}
+	_ = botH1Resp.Body.Close()
+	gotBotH1 := <-captured
+	verifyWithNodeHeaderCheck(t, gotBotH1.XEdgeFP, secretHex, false, true, true)
+
 	// Also test clean Chrome GREASE+H2 signature payload verifies with Node's verifyEdgeFingerprint
 	chromeInfo := ParseClientHello(buildTestClientHelloRecord(
 		0x0303, "app.example",
@@ -462,6 +473,10 @@ func TestReverseProxySanitizationSigningAndNodeParity(t *testing.T) {
 		[]string{"h2", "http/1.1"},
 		[]uint16{0x0033},
 	))
+	ja4Bot, h2Bot := evaluateMismatches("Mozilla/5.0 (compatible; AttestationProbe/1.0)", 2, chromeInfo)
+	if !ja4Bot || h2Bot {
+		t.Fatalf("expected non-browser UA over H2 to flag ja4Mismatch=true http2Mismatch=false, got ja4=%v h2=%v", ja4Bot, h2Bot)
+	}
 	ja4Mismatch, h2Mismatch := evaluateMismatches("Mozilla/5.0 Chrome/130.0.0.0 Safari/537.36", 2, chromeInfo)
 	if ja4Mismatch || h2Mismatch {
 		t.Fatalf("expected real Chrome GREASE+h2 to pass mismatch checks, got ja4=%v h2=%v", ja4Mismatch, h2Mismatch)
