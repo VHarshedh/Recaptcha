@@ -330,6 +330,25 @@ function testP3TimelinePlatformAndStubFonts() {
   const subtleScored = computeScore({ ...adapted, runtime: subtleRt }, null, { sessionAgeMs: 1500 });
   assert(subtleScored.score <= 0.10, `expected SubtleCrypto hook hard clamp <= 0.10, got ${subtleScored.score}`);
 
+  // Throwing toString overrides must still emit network/native anomalies instead of probe_interrupted.
+  const throwingToStringFetch = function nativeMaskedFetch() {};
+  Object.defineProperty(throwingToStringFetch, "toString", {
+    get() { throw new Error("blocked toString"); },
+  });
+  const throwingFetchCtx = makeBrowserCtx(throwingToStringFetch, null);
+  vm.runInContext(rtSrc, throwingFetchCtx, { filename: "collector.js" });
+  const throwingFetchRt = throwingFetchCtx.RuntimeIntegrity.collect(collectOpts);
+  assert(throwingFetchRt.probeGroups.network.includes("wrapped_fetch"), "expected wrapped_fetch even with throwing toString");
+  assert(!throwingFetchRt.probeGroups.coverage.includes("probe_interrupted"), "window.fetch probe must not abort to coverage");
+
+  const nonCallableDigest = function maskedDigest() {};
+  Object.defineProperty(nonCallableDigest, "toString", { value: null });
+  const nonCallableSubtleCtx = makeBrowserCtx(null, nonCallableDigest);
+  vm.runInContext(rtSrc, nonCallableSubtleCtx, { filename: "collector.js" });
+  const nonCallableSubtleRt = nonCallableSubtleCtx.RuntimeIntegrity.collect(collectOpts);
+  assert(nonCallableSubtleRt.probeGroups.native.includes("tostring_mismatch"), "expected tostring_mismatch when toString is non-callable");
+  assert(nonCallableSubtleRt.tampering_detected, "non-callable SubtleCrypto method toString must flag tampering");
+
   assert.equal(_scoreHardware(adapted.hardware), 1.0);
 }
 

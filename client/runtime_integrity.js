@@ -99,6 +99,14 @@
       // Absolute line offsets cannot be validated without a known script build
       // and source map. Large offsets alone are normal in bundled applications.
     }
+    function safeDirectToString(fn) {
+      try {
+        if (typeof fn.toString !== 'function') return { ok: false, value: null };
+        return { ok: true, value: apply(fn.toString, fn, []) };
+      } catch (_) {
+        return { ok: false, value: null };
+      }
+    }
     function nativeFunction(fn, label) {
       if (typeof fn !== 'function') {
         note('native', 0.65, label + ': expected callable native member', 'non_callable_member');
@@ -110,8 +118,8 @@
       const source = apply(stringify, fn, []);
       if (!nativeShape.test(source))
         note('native', 0.65, label + ': intrinsic toString exposes non-native source', 'non_native_source');
-      const direct = apply(fn.toString, fn, []);
-      if (direct !== source)
+      const direct = safeDirectToString(fn);
+      if (!direct.ok || direct.value !== source)
         note('native', 0.65, label + ': direct and intrinsic toString disagree', 'tostring_mismatch');
       if (hasOwn(fn, 'toString'))
         note('native', 0.35, label + ': unexpected own toString override', 'own_tostring');
@@ -203,8 +211,10 @@
           return;
         }
         const fetchSrc = apply(stringify, root.fetch, []);
+        const directFetch = safeDirectToString(root.fetch);
         if (!nativeShape.test(fetchSrc) ||
-            apply(root.fetch.toString, root.fetch, []) !== fetchSrc ||
+            !directFetch.ok ||
+            directFetch.value !== fetchSrc ||
             hasOwn(root.fetch, 'toString')) {
           note('network', 0.25, 'window.fetch: non-native wrapper detected', 'wrapped_fetch');
         }
