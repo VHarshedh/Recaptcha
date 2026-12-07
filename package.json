@@ -20,7 +20,9 @@
     "pow_client.js",
     "pow_inline.js",
     "readme.md",
-    "SECURITY.md"
+    "SECURITY.md",
+    "!edge-proxy/",
+    "!docker-compose.yml"
   ],
   "exports": {
     ".": "./index.js",

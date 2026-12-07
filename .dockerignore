@@ -21,3 +21,5 @@ security_report.md
 SECURITY_REMEDIATION.md
 bugs.md
 test-results.txt
+edge-proxy/
+docker-compose.yml

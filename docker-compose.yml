@@ -1,0 +1,47 @@
+services:
+  edge-proxy:
+    build: ./edge-proxy
+    ports:
+      - "8443:8443"
+    environment:
+      LISTEN_ADDR: ":8443"
+      UPSTREAM_URL: "http://attestation:3100"
+      TLS_CERT_PATH: "/run/certs/tls.crt"
+      TLS_KEY_PATH: "/run/certs/tls.key"
+      EDGE_FP_SECRET: "${EDGE_FP_SECRET:?EDGE_FP_SECRET must be a 32-byte hex or base64 key}"
+    volumes:
+      - ./certs:/run/certs:ro
+    depends_on:
+      - attestation
+    networks:
+      - edge_public
+      - internal
+    restart: unless-stopped
+
+  attestation:
+    image: node:22-alpine
+    working_dir: /app
+    # Replace entrypoint/command with your production bootstrap configuring
+    # createServer({ adaptive }) / createRedisDeployment() + authorize/Passkeys
+    # (attestation/server.js refuses direct startup under NODE_ENV=production).
+    command: ["node", "attestation/server.js", "3100"]
+    environment:
+      NODE_ENV: "production"
+      TRUST_PROXY: "1"
+      ATTESTATION_STATE_MODE: "single-process"
+      EDGE_FP_SECRET: "${EDGE_FP_SECRET:?EDGE_FP_SECRET must be a 32-byte hex or base64 key}"
+      ATTESTATION_KEY_PATH: "/run/secrets/attestation_key.json"
+      ALLOWED_ORIGINS: "${ALLOWED_ORIGINS:-https://localhost:8443}"
+    volumes:
+      - ./:/app:ro
+      - ./secrets:/run/secrets:ro
+    networks:
+      - internal
+    restart: unless-stopped
+
+networks:
+  edge_public:
+    driver: bridge
+  internal:
+    driver: bridge
+    internal: true
