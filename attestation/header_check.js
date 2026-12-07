@@ -115,7 +115,12 @@ function compatiblePlatformOS(secPlatform, platformOS) {
   const baseResult = { penalty: Math.min(1, penalty), anomalies };
   if (opts?.edgeCheck) return mergeEdgeHeaderCheck(baseResult, opts.edgeCheck);
   if (opts?.edgeFpSecret && opts?.req && process.env.TRUST_PROXY === "1") {
-    return mergeEdgeHeaderCheck(baseResult, verifyEdgeFingerprint(opts.req, opts.edgeFpSecret));
+    return mergeEdgeHeaderCheck(
+      baseResult,
+      verifyEdgeFingerprint(opts.req, opts.edgeFpSecret, {
+        requireRequestBinding: Boolean(opts.requireRequestBinding),
+      })
+    );
   }
   return baseResult;
 }

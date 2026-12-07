@@ -9,6 +9,8 @@ services:
       TLS_CERT_PATH: "/run/certs/tls.crt"
       TLS_KEY_PATH: "/run/certs/tls.key"
       EDGE_FP_SECRET: "${EDGE_FP_SECRET:?EDGE_FP_SECRET must be a 32-byte hex or base64 key}"
+      ALLOWED_HOSTS: "${ALLOWED_HOSTS:-}"
+      CANONICAL_HOST: "${CANONICAL_HOST:-}"
     volumes:
       - ./certs:/run/certs:ro
     depends_on:

@@ -8,10 +8,29 @@
 "use strict";
 
 const crypto = require("node:crypto");
+const { getClientIP, normalizeIP } = require("./ip_mask");
 
 const MAX_EDGE_FP_HEADER_LEN = 2048;
 const DEFAULT_EDGE_FP_MAX_AGE_MS = 30_000;
 const DEFAULT_EDGE_FP_CLOCK_SKEW_MS = 5_000;
+
+function canonicalHost(raw) {
+  if (typeof raw !== "string") return "";
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed || trimmed.length > 512 || /[\s\x00-\x1f\x7f]/.test(trimmed)) return "";
+  return trimmed;
+}
+
+function normalizedRequestPath(req) {
+  if (typeof req?.url !== "string" || !req.url) return "";
+  const rawPath = req.url.split("?")[0];
+  return rawPath || "/";
+}
+
+function isOptionalBindingString(value) {
+  if (value === undefined) return true;
+  return typeof value === "string" && value.length > 0 && value.length <= 512 && !/[\x00-\x1f\x7f]/.test(value);
+}
 
 function isCanonicalBase64Url(segment) {
   if (typeof segment !== "string" || segment.length === 0 || !/^[A-Za-z0-9_-]+$/.test(segment)) {
@@ -79,7 +98,34 @@ function normalizeEdgeClaims(claims, now = Date.now()) {
   if (typeof fpHash !== "string" || !/^[\x20-\x7e]{1,128}$/.test(fpHash)) {
     throw new Error("Invalid edge fingerprint fpHash");
   }
-  return { ts, ja4Mismatch, http2Mismatch, asnRisk, fpHash };
+  const normalized = { ts, ja4Mismatch, http2Mismatch, asnRisk, fpHash };
+  if (claims.method !== undefined) {
+    if (typeof claims.method !== "string" || !claims.method.trim()) {
+      throw new Error("Invalid edge fingerprint method");
+    }
+    normalized.method = claims.method.trim().toUpperCase();
+  }
+  if (claims.path !== undefined) {
+    if (!isOptionalBindingString(claims.path)) {
+      throw new Error("Invalid edge fingerprint path");
+    }
+    normalized.path = claims.path;
+  }
+  if (claims.host !== undefined) {
+    const h = canonicalHost(claims.host);
+    if (!h) {
+      throw new Error("Invalid edge fingerprint host");
+    }
+    normalized.host = h;
+  }
+  if (claims.ip !== undefined) {
+    const ip = normalizeIP(claims.ip);
+    if (ip === "unknown") {
+      throw new Error("Invalid edge fingerprint ip");
+    }
+    normalized.ip = ip;
+  }
+  return normalized;
 }
 
 /**
@@ -129,7 +175,12 @@ function failedEdgeResult({
 function verifyEdgeFingerprint(
   req,
   secret,
-  { now = Date.now(), maxAgeMs = DEFAULT_EDGE_FP_MAX_AGE_MS, clockSkewMs = DEFAULT_EDGE_FP_CLOCK_SKEW_MS } = {}
+  {
+    now = Date.now(),
+    maxAgeMs = DEFAULT_EDGE_FP_MAX_AGE_MS,
+    clockSkewMs = DEFAULT_EDGE_FP_CLOCK_SKEW_MS,
+    requireRequestBinding = false,
+  } = {}
 ) {
   const secretBuf = parseEdgeFpSecret(secret);
   if (!secretBuf) throw new Error("edgeFpSecret is required for verification");
@@ -181,7 +232,11 @@ function verifyEdgeFingerprint(
     payload.asnRisk < 0 ||
     payload.asnRisk > 1 ||
     typeof payload.fpHash !== "string" ||
-    !/^[\x20-\x7e]{1,128}$/.test(payload.fpHash)
+    !/^[\x20-\x7e]{1,128}$/.test(payload.fpHash) ||
+    !isOptionalBindingString(payload.method) ||
+    !isOptionalBindingString(payload.path) ||
+    !isOptionalBindingString(payload.host) ||
+    !isOptionalBindingString(payload.ip)
   ) {
     return failedEdgeResult({
       reason: "malformed_edge_fp_claims",
@@ -203,6 +258,41 @@ function verifyEdgeFingerprint(
       ja4Mismatch: payload.ja4Mismatch,
       http2Mismatch: payload.http2Mismatch,
     });
+  }
+
+  if (requireRequestBinding) {
+    const reqMethod = typeof req?.method === "string" ? req.method.trim().toUpperCase() : "";
+    const reqPath = normalizedRequestPath(req);
+    const reqHost = canonicalHost(req?.headers?.host);
+    const reqIP = getClientIP(req);
+    const claimMethod = typeof payload.method === "string" ? payload.method.trim().toUpperCase() : "";
+    const claimPath = typeof payload.path === "string" ? payload.path : "";
+    const claimHost = canonicalHost(payload.host);
+    const claimIP = typeof payload.ip === "string" ? normalizeIP(payload.ip) : "unknown";
+
+    if (
+      !reqMethod ||
+      !reqPath ||
+      !reqHost ||
+      reqIP === "unknown" ||
+      claimMethod !== reqMethod ||
+      claimPath !== reqPath ||
+      claimHost !== reqHost ||
+      claimIP !== reqIP
+    ) {
+      return failedEdgeResult({
+        reason: "edge_fp_request_mismatch",
+        anomaly: "edge_fp_request_mismatch",
+        penalty: 0.95,
+        signatureValid: true,
+        fresh: true,
+        fpHash: payload.fpHash,
+        asnRisk: payload.asnRisk,
+        ts: payload.ts,
+        ja4Mismatch: payload.ja4Mismatch,
+        http2Mismatch: payload.http2Mismatch,
+      });
+    }
   }
 
   const anomalies = [];

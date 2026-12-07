@@ -400,6 +400,18 @@ func TestReverseProxySanitizationSigningAndNodeParity(t *testing.T) {
 		t.Fatalf("expected signed X-Edge-FP replacing spoofed header, got %q", gotPlain.XEdgeFP)
 	}
 	verifyWithNodeHeaderCheck(t, gotPlain.XEdgeFP, secretHex, false, true, true)
+	plainParts := strings.Split(gotPlain.XEdgeFP, ".")
+	plainPayloadBytes, err := base64.RawURLEncoding.DecodeString(plainParts[0])
+	if err != nil {
+		t.Fatalf("failed to decode X-Edge-FP payload: %v", err)
+	}
+	var gotClaims edgeFPPayload
+	if err := json.Unmarshal(plainPayloadBytes, &gotClaims); err != nil {
+		t.Fatalf("failed to unmarshal X-Edge-FP payload: %v", err)
+	}
+	if gotClaims.Method != "POST" || gotClaims.Path != "/attest" || gotClaims.Host != "app.example:8443" || gotClaims.IP != "127.0.0.1" {
+		t.Fatalf("unexpected request-binding claims: %+v", gotClaims)
+	}
 
 	// 2. Real TLS + HTTP/2 end-to-end proxy test verifying peekConn + ConnContext + ALPN
 	cert := makeSelfSignedCertForTest(t)
@@ -509,4 +521,119 @@ func TestReverseProxySanitizationSigningAndNodeParity(t *testing.T) {
 		t.Fatalf("expected loadConfigFromEnv to reject missing required env vars")
 	}
 	_ = os.Setenv("EDGE_FP_SECRET", oldSecret)
+}
+
+func TestAllowedHostsAndCanonicalHostPinning(t *testing.T) {
+	secretBytes := make([]byte, 32)
+	for i := range secretBytes {
+		secretBytes[i] = byte(i + 7)
+	}
+	secretHex := make([]byte, 0, 64)
+	for _, b := range secretBytes {
+		secretHex = append(secretHex, "0123456789abcdef"[b>>4], "0123456789abcdef"[b&0x0f])
+	}
+
+	type seen struct {
+		Host    string
+		XEdgeFP string
+	}
+	seenCh := make(chan seen, 4)
+	upstreamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenCh <- seen{Host: r.Host, XEdgeFP: r.Header.Get("X-Edge-FP")}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstreamSrv.Close()
+	upstreamURL, _ := url.Parse(upstreamSrv.URL)
+
+	pinnedProxy := httptest.NewServer(newReverseProxyWithOptions(
+		upstreamURL,
+		secretBytes,
+		time.Now,
+		proxyOptions{
+			AllowedHosts:  []string{"allowed.example", "pinned.example:8443"},
+			CanonicalHost: "canonical.example",
+		},
+	))
+	defer pinnedProxy.Close()
+
+	// Disallowed Host must be rejected with 421 before proxying upstream or signing X-Edge-FP.
+	badReq, _ := http.NewRequest(http.MethodPost, pinnedProxy.URL+"/attest?foo=bar", strings.NewReader("{}"))
+	badReq.Host = "evil.example:8443"
+	badResp, err := http.DefaultClient.Do(badReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = badResp.Body.Close()
+	if badResp.StatusCode != http.StatusMisdirectedRequest {
+		t.Fatalf("expected 421 for disallowed Host, got %d", badResp.StatusCode)
+	}
+	select {
+	case unexpected := <-seenCh:
+		t.Fatalf("disallowed Host unexpectedly reached upstream: %+v", unexpected)
+	default:
+	}
+
+	// Wrong port on port-pinned entry must also be rejected with 421.
+	badPortReq, _ := http.NewRequest(http.MethodPost, pinnedProxy.URL+"/attest", strings.NewReader("{}"))
+	badPortReq.Host = "pinned.example:9443"
+	badPortResp, err := http.DefaultClient.Do(badPortReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = badPortResp.Body.Close()
+	if badPortResp.StatusCode != http.StatusMisdirectedRequest {
+		t.Fatalf("expected 421 for mismatched port on pinned host, got %d", badPortResp.StatusCode)
+	}
+
+	// Allowed Host passes allowlist AND gets Host + signed host claim pinned to CANONICAL_HOST.
+	goodReq, _ := http.NewRequest(http.MethodGet, pinnedProxy.URL+"?x=1", nil)
+	goodReq.Host = "allowed.example:8443"
+	goodResp, err := http.DefaultClient.Do(goodReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = goodResp.Body.Close()
+	if goodResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for allowed Host, got %d", goodResp.StatusCode)
+	}
+
+	got := <-seenCh
+	if got.Host != "canonical.example" {
+		t.Fatalf("expected upstream Host overwritten by CANONICAL_HOST, got %q", got.Host)
+	}
+	parts := strings.Split(got.XEdgeFP, ".")
+	if len(parts) != 2 {
+		t.Fatalf("invalid X-Edge-FP format: %q", got.XEdgeFP)
+	}
+	rawJSON, err := base64.RawURLEncoding.DecodeString(parts[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var claims edgeFPPayload
+	if err := json.Unmarshal(rawJSON, &claims); err != nil {
+		t.Fatal(err)
+	}
+	if claims.Method != "GET" || claims.Path != "/" || claims.Host != "canonical.example" || claims.IP != "127.0.0.1" {
+		t.Fatalf("expected path='/' and canonical host binding, got %+v", claims)
+	}
+
+	// Cross-check with Node requireRequestBinding: true
+	verifyScript := `
+const assert = require("node:assert/strict");
+const { verifyEdgeFingerprint } = require("./attestation/header_check");
+process.env.TRUST_PROXY = "1";
+const res = verifyEdgeFingerprint({
+  method: "GET",
+  url: "/?x=1",
+  headers: { host: "canonical.example", "x-forwarded-for": "127.0.0.1", "x-edge-fp": process.argv[1] }
+}, process.argv[2], { requireRequestBinding: true });
+assert.equal(res.signatureValid, true);
+assert.equal(res.ja4Mismatch, true);
+assert.equal(res.reason, "ja4_and_http2_mismatch");
+`
+	cmd := exec.Command("node", "-e", verifyScript, got.XEdgeFP, string(secretHex))
+	cmd.Dir = ".."
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("Node request-binding parity check failed: %v\noutput: %s", err, string(out))
+	}
 }

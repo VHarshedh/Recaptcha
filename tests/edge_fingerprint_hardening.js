@@ -318,13 +318,61 @@ async function testEdgeFingerprintHardening() {
         "x-forwarded-for": "198.51.100.42",
       };
 
-      // Valid header passes and issues signed token
-      const validEdgeHdr = signEdgeFingerprint(baseClaims, secret, { now: Date.now() });
+      const targetHost = new URL(base).host.toLowerCase();
+      const boundClaims = {
+        ...baseClaims,
+        method: "POST",
+        path: "/attest",
+        host: targetHost,
+        ip: "198.51.100.42",
+      };
+
+      // Valid request-bound header passes and issues signed token
+      const validEdgeHdr = signEdgeFingerprint(boundClaims, secret, { now: Date.now() });
       const passRes = await sendEncryptedAttest(base, sessionStore, () => capturedSid, hdrs, ua, { "x-edge-fp": validEdgeHdr });
       assert.equal(passRes.status, 200);
       assert.equal(passRes.json.status, "passed");
       assert(passRes.json.score >= 0.70);
       assert(verifyToken(passRes.json.token, { action: "login", origin: base, host: base, clientIP: "198.51.100.42" }).valid);
+
+      // Unbound X-Edge-FP (missing method/path/host/ip) fails closed when server requires request binding
+      const unboundHdr = signEdgeFingerprint(baseClaims, secret, { now: Date.now() });
+      const unboundRes = await sendEncryptedAttest(base, sessionStore, () => capturedSid, hdrs, ua, { "x-edge-fp": unboundHdr });
+      assert.equal(unboundRes.json.status, "step_up_visual");
+      assert(unboundRes.json.score <= 0.10);
+      assert.equal(unboundRes.json.token, undefined);
+
+      // Replaying X-Edge-FP minted for GET /collector.js onto POST /attest fails with edge_fp_request_mismatch
+      const collectorHdr = signEdgeFingerprint({
+        ...boundClaims,
+        method: "GET",
+        path: "/collector.js",
+      }, secret, { now: Date.now() });
+      const wrongEndpointRes = await sendEncryptedAttest(base, sessionStore, () => capturedSid, hdrs, ua, { "x-edge-fp": collectorHdr });
+      assert.equal(wrongEndpointRes.json.status, "step_up_visual");
+      assert(wrongEndpointRes.json.score <= 0.10);
+      assert.equal(wrongEndpointRes.json.token, undefined);
+
+      // Replaying X-Edge-FP from another Host fails with edge_fp_request_mismatch
+      const wrongHostHdr = signEdgeFingerprint({
+        ...boundClaims,
+        host: "other.example",
+      }, secret, { now: Date.now() });
+      const wrongHostRes = await sendEncryptedAttest(base, sessionStore, () => capturedSid, hdrs, ua, { "x-edge-fp": wrongHostHdr });
+      assert.equal(wrongHostRes.json.status, "step_up_visual");
+      assert(wrongHostRes.json.score <= 0.10);
+      assert.equal(wrongHostRes.json.token, undefined);
+
+      // Replaying X-Edge-FP from another client IP fails with edge_fp_request_mismatch
+      const wrongIpHdr = signEdgeFingerprint({
+        ...boundClaims,
+        ip: "203.0.113.99",
+      }, secret, { now: Date.now() });
+      const wrongIpRes = await sendEncryptedAttest(base, sessionStore, () => capturedSid, hdrs, ua, { "x-edge-fp": wrongIpHdr });
+      assert.equal(wrongIpRes.json.status, "step_up_visual");
+      assert(wrongIpRes.json.score <= 0.10);
+      assert.equal(wrongIpRes.json.token, undefined);
+      assert(e2eLogs.some((e) => e.event === "edge_fingerprint_mismatch" && e.reason === "edge_fp_request_mismatch"));
 
       // Missing header fails closed to step_up_visual and logs edge_fingerprint_mismatch
       const missingRes = await sendEncryptedAttest(base, sessionStore, () => capturedSid, hdrs, ua);
@@ -339,7 +387,7 @@ async function testEdgeFingerprintHardening() {
       assert.equal(tamperedRes.json.token, undefined);
 
       // Expired header fails closed
-      const staleHdr = signEdgeFingerprint({ ...baseClaims, ts: Date.now() - 35_000 }, secret);
+      const staleHdr = signEdgeFingerprint({ ...boundClaims, ts: Date.now() - 35_000 }, secret);
       const staleRes = await sendEncryptedAttest(base, sessionStore, () => capturedSid, hdrs, ua, { "x-edge-fp": staleHdr });
       assert.equal(staleRes.json.status, "step_up_visual");
       assert(staleRes.json.score <= 0.10);
@@ -347,7 +395,7 @@ async function testEdgeFingerprintHardening() {
 
       // Mismatched JA4 / HTTP2 flags fail closed and emit structured warning
       const mismatchHdr = signEdgeFingerprint({
-        ...baseClaims,
+        ...boundClaims,
         ts: Date.now(),
         ja4Mismatch: true,
         http2Mismatch: true,

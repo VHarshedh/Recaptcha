@@ -65,7 +65,7 @@ function noteTokenIssuance(result, req) {
 const handleAttest = createDecryptHandler(sessionStore, async (telemetry, req, res, headerCheck, session) => {
   const key = rateKey(req);
   const effectiveHeaderCheck = (configuredEdgeSecret && process.env.TRUST_PROXY === "1")
-    ? mergeEdgeHeaderCheck(headerCheck, verifyEdgeFingerprint(req, configuredEdgeSecret))
+    ? mergeEdgeHeaderCheck(headerCheck, verifyEdgeFingerprint(req, configuredEdgeSecret, { requireRequestBinding: true }))
     : headerCheck;
   const result = await adaptive.assess(telemetry, req, effectiveHeaderCheck, session, await rateLimiter.penalty(key));
   if (result.status === "passed") await rateLimiter.success(key);
