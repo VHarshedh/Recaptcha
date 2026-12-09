@@ -17,8 +17,10 @@ Zero-dependency Go standard-library TLS-terminating reverse proxy placed in fron
 - `TLS_KEY_PATH` **(required)**: Path to matching TLS private key PEM.
 - `LISTEN_ADDR` *(default `:8443`)*: Public TLS listen address.
 - `UPSTREAM_URL` *(default `http://127.0.0.1:3100`)*: Upstream URL for `attestation/server.js`.
-- `ALLOWED_HOSTS` *(optional)*: Comma-separated lowercase hostnames or `host:port` allowlist (e.g. `captcha.example.com,localhost:8443`). Requests with unlisted or malformed `Host` headers receive `421 Misdirected Request`.
+- `ALLOWED_HOSTS` *(optional)*: Comma-separated lowercase hostnames or `host:port` allowlist (e.g. `captcha.example.com,localhost:8443`). Requests with unlisted or malformed `Host` headers receive `421 Misdirected Request`. Note `GET /healthz` is served directly by `edge-proxy` before `ALLOWED_HOSTS` checks (`200 {"status":"ok"}`), and `/edge-proxy --healthcheck` probes `https://127.0.0.1:<port>/healthz` for `FROM scratch` container healthchecks.
 - `CANONICAL_HOST` *(optional)*: Overwrites upstream `Host` and the signed `X-Edge-FP` `host` claim with a pinned hostname/port.
+- `EDGE_ALLOW_HTTP1` *(default unset / `false`)*: Set to `1` to allow HTTP/1.1 connections without setting `http2Mismatch` (for corporate TLS proxies that downgrade H2).
+- `EDGE_RELAX_GREASE` *(default unset / `false`)*: Set to `1` to allow Chrome/Safari user agents without TLS GREASE extensions (for corporate TLS-inspecting proxies).
 
 ## Deployment & Tests
 

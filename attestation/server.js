@@ -29,7 +29,53 @@ const { createMiddleware, createDecryptHandler, SessionStore } = require("../com
 const PORT = parseInt(process.argv[2], 10) || 3100;
 const rateKey = (req) => maskIP(getClientIP(req));
 
-function createServer({ sessionStore = new SessionStore(), allowInsecureDemo = false, logger = null, tokenIssuanceAlertPerMinute = parsePositiveIntEnv("ATTESTATION_ISSUANCE_ALERT_PER_MIN", 100), monitor = new TelemetryMonitor({ issuanceLimitPerMinute: tokenIssuanceAlertPerMinute }), adaptive = new AdaptiveChallenge(new SessionStore(10_000, 60_000), { allowInsecureDemo, logger, monitor }), allowedOrigins = process.env.ALLOWED_ORIGINS ? process.env.ALLOWED_ORIGINS.split(",").map(s => s.trim()) : [], rateLimit = {}, rateLimiter = new RateLimiter(rateLimit), passkeys = null, edgeFpSecret = undefined } = {}) {
+function normalizeAttestEndpoint(raw) {
+  if (typeof raw !== "string") throw new Error("Invalid attestEndpoint");
+  const trimmed = raw.trim();
+  if (!trimmed || /[\s\x00-\x1f\x7f]/.test(trimmed)) {
+    throw new Error("Invalid attestEndpoint");
+  }
+  if (trimmed.startsWith("https://")) {
+    let parsed;
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      throw new Error("Invalid attestEndpoint");
+    }
+    if (parsed.protocol !== "https:" || !parsed.hostname) {
+      throw new Error("Invalid attestEndpoint");
+    }
+    return trimmed.replace(/\/+$/, "");
+  }
+  if (!trimmed.startsWith("/")) {
+    throw new Error("Invalid attestEndpoint: must start with '/' or 'https://'");
+  }
+  const stripped = trimmed.replace(/\/+$/, "");
+  if (!stripped) throw new Error("Invalid attestEndpoint");
+  return stripped;
+}
+
+function createServer({
+  sessionStore = new SessionStore(10_000, 300_000, parsePositiveIntEnv("SESSION_MAX_PER_SUBNET", 15)),
+  allowInsecureDemo = false,
+  logger = null,
+  tokenIssuanceAlertPerMinute = parsePositiveIntEnv("ATTESTATION_ISSUANCE_ALERT_PER_MIN", 100),
+  monitor = new TelemetryMonitor({ issuanceLimitPerMinute: tokenIssuanceAlertPerMinute }),
+  adaptive = new AdaptiveChallenge(
+    new SessionStore(10_000, 60_000, parsePositiveIntEnv("SESSION_MAX_PER_SUBNET", 15)),
+    { allowInsecureDemo, logger, monitor }
+  ),
+  allowedOrigins = process.env.ALLOWED_ORIGINS ? process.env.ALLOWED_ORIGINS.split(",").map(s => s.trim()) : [],
+  rateLimit = {},
+  rateLimiter = new RateLimiter({
+    maxRequests: parsePositiveIntEnv("RATE_LIMIT_MAX_REQ", 30),
+    windowMs: parsePositiveIntEnv("RATE_LIMIT_WINDOW_MS", 60_000),
+    ...rateLimit,
+  }),
+  passkeys = null,
+  edgeFpSecret = undefined,
+  attestEndpoint = process.env.ATTEST_ENDPOINT || "/attest",
+} = {}) {
 if (process.env.NODE_ENV === "production" && process.env.ATTESTATION_STATE_MODE !== "single-process" && !(sessionStore.distributed && adaptive.store.distributed && rateLimiter.distributed))
   throw new Error("Local state requires ATTESTATION_STATE_MODE=single-process; clustered deployment is unsupported");
 const configuredEdgeSecret = parseEdgeFpSecret(edgeFpSecret);
@@ -41,8 +87,14 @@ if (configuredEdgeSecret && process.env.TRUST_PROXY !== "1") {
     reason: "edge_fp_secret_configured_without_trust_proxy",
   });
 }
+const normalizedAttestEndpoint = normalizeAttestEndpoint(attestEndpoint);
+const customAttestPath =
+  normalizedAttestEndpoint.startsWith("/") && normalizedAttestEndpoint !== "/attest"
+    ? normalizedAttestEndpoint
+    : null;
+const customChallengePath = customAttestPath ? `${customAttestPath}/verify-challenge` : null;
 const origins = new Set(allowedOrigins.map(value => { const origin = normalizeOrigin(value); if (!origin) throw new Error("invalid allowed origin"); return origin; }));
-const collectorMiddleware = createMiddleware({ attestEndpoint: "/attest", sessionStore });
+const collectorMiddleware = createMiddleware({ attestEndpoint: normalizedAttestEndpoint, sessionStore });
 const verifiedEdgeChecks = new WeakMap();
 
 async function noteTokenIssuance(result, req) {
@@ -144,13 +196,15 @@ const server = http.createServer(async (req, res) => {
   }
 
   try {
+  const isAttestRoute = url === "/attest" || (customAttestPath !== null && url === customAttestPath);
+  const isChallengeRoute = url === "/attest/verify-challenge" || (customChallengePath !== null && url === customChallengePath);
   const isProtectedEdgeRoute =
     (url === "/collector.js" && req.method === "GET") ||
-    (url === "/attest" && req.method === "POST") ||
-    (url === "/attest/verify-challenge" && req.method === "POST") ||
+    (isAttestRoute && req.method === "POST") ||
+    (isChallengeRoute && req.method === "POST") ||
     (Boolean(passkeys) && Boolean(url?.startsWith("/passkeys/")) && req.method === "POST");
 
-  if (["/collector.js", "/attest", "/attest/verify-challenge"].includes(url) || url?.startsWith("/passkeys/")) {
+  if (url === "/collector.js" || isAttestRoute || isChallengeRoute || url?.startsWith("/passkeys/")) {
     const key = rateKey(req);
     const limit = await rateLimiter.check(key);
     if (!limit.allowed) {
@@ -169,7 +223,7 @@ const server = http.createServer(async (req, res) => {
       !edgeCheck.fresh ||
       edgeCheck.reason === "edge_fp_request_mismatch";
     const challengeNetworkMismatch =
-      url === "/attest/verify-challenge" && edgeCheck.valid === false;
+      isChallengeRoute && edgeCheck.valid === false;
     if (cryptoOrBindingFailed || challengeNetworkMismatch) {
       await rateLimiter.failure(key);
       emitSecurityWarning(logger, "edge_fingerprint_mismatch", {
@@ -202,8 +256,8 @@ const server = http.createServer(async (req, res) => {
       res.setHeader("Cross-Origin-Resource-Policy", "cross-origin");
       return await collectorMiddleware(req, res);
     }
-    if (url === "/attest/verify-challenge" && req.method === "POST") return await handleChallenge(req, res);
-    if (url === "/attest" && req.method === "POST") return await handleAttest(req, res);
+    if (isChallengeRoute && req.method === "POST") return await handleChallenge(req, res);
+    if (isAttestRoute && req.method === "POST") return await handleAttest(req, res);
 
     if (url === "/pubkey" && req.method === "GET")  return handlePubkey(req, res);
     if (url === "/health" && req.method === "GET")  return handleHealth(req, res);

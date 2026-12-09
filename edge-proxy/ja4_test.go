@@ -636,4 +636,124 @@ assert.equal(res.reason, "ja4_and_http2_mismatch");
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("Node request-binding parity check failed: %v\noutput: %s", err, string(out))
 	}
+
+	// DEP-6: GET /healthz bypasses ALLOWED_HOSTS (200 {"status":"ok"}) without touching upstream.
+	healthzReq, _ := http.NewRequest(http.MethodGet, pinnedProxy.URL+"/healthz", nil)
+	healthzReq.Host = "127.0.0.1:8443"
+	healthzResp, err := http.DefaultClient.Do(healthzReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	healthzBody, _ := io.ReadAll(healthzResp.Body)
+	_ = healthzResp.Body.Close()
+	if healthzResp.StatusCode != http.StatusOK || string(healthzBody) != `{"status":"ok"}` {
+		t.Fatalf("expected 200 {\"status\":\"ok\"} from /healthz under ALLOWED_HOSTS, got %d %q", healthzResp.StatusCode, string(healthzBody))
+	}
+	select {
+	case unexpected := <-seenCh:
+		t.Fatalf("/healthz unexpectedly forwarded to upstream: %+v", unexpected)
+	default:
+	}
+}
+
+func TestCorporateProxyFlagsAllowHTTP1AndRelaxGREASE(t *testing.T) {
+	chromeGreaseH1 := ParseClientHello(buildTestClientHelloRecord(
+		0x0303, "app.example",
+		[]uint16{0x2a2a, 0x1301, 0xc02f},
+		[]uint16{0x6a6a, 0x0304},
+		[]string{"http/1.1"},
+		[]uint16{0x0033},
+	))
+	ja4, h2 := evaluateMismatchesWithOptions(
+		"Mozilla/5.0 Chrome/130.0.0.0 Safari/537.36", 1, chromeGreaseH1,
+		proxyOptions{AllowHTTP1: true},
+	)
+	if ja4 || h2 {
+		t.Fatalf("expected AllowHTTP1=true to clear http2Mismatch on Chrome GREASE H1, got ja4=%v h2=%v", ja4, h2)
+	}
+
+	chromeNoGreaseH2 := ParseClientHello(buildTestClientHelloRecord(
+		0x0303, "app.example",
+		[]uint16{0x1301, 0xc02f},
+		[]uint16{0x0304},
+		[]string{"h2", "http/1.1"},
+		[]uint16{0x0033},
+	))
+	ja4Relax, h2Relax := evaluateMismatchesWithOptions(
+		"Mozilla/5.0 Chrome/130.0.0.0 Safari/537.36", 2, chromeNoGreaseH2,
+		proxyOptions{RelaxGREASE: true},
+	)
+	if ja4Relax || h2Relax {
+		t.Fatalf("expected RelaxGREASE=true to clear ja4Mismatch on no-GREASE H2, got ja4=%v h2=%v", ja4Relax, h2Relax)
+	}
+
+	// Non-browser UA must still fail ja4Mismatch even when AllowHTTP1 + RelaxGREASE are enabled.
+	botJA4, botH2 := evaluateMismatchesWithOptions(
+		"Mozilla/5.0 (compatible; AttestationProbe/1.0)", 1, chromeNoGreaseH2,
+		proxyOptions{AllowHTTP1: true, RelaxGREASE: true},
+	)
+	if !botJA4 || botH2 {
+		t.Fatalf("expected non-browser UA to keep ja4Mismatch=true with relaxed options, got ja4=%v h2=%v", botJA4, botH2)
+	}
+
+	// End-to-end TLS H1 no-GREASE client behind edge-proxy with EDGE_ALLOW_HTTP1 + EDGE_RELAX_GREASE
+	secret := make([]byte, 32)
+	for i := range secret {
+		secret[i] = byte(0xa0 + i)
+	}
+	capturedFP := make(chan string, 1)
+	upstreamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		capturedFP <- r.Header.Get("X-Edge-FP")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstreamSrv.Close()
+	upstreamURL, _ := url.Parse(upstreamSrv.URL)
+
+	cert := makeSelfSignedCertForTest(t)
+	rawLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, tlsCfg := newEdgeServerWithOptions(
+		rawLn.Addr().String(), upstreamURL, cert, secret, time.Now,
+		proxyOptions{AllowHTTP1: true, RelaxGREASE: true},
+	)
+	go func() {
+		_ = srv.Serve(tls.NewListener(newPeekListener(rawLn), tlsCfg))
+	}()
+	defer srv.Close()
+
+	h1Client := &http.Client{
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{InsecureSkipVerify: true, NextProtos: []string{"http/1.1"}},
+			TLSNextProto:    map[string]func(string, *tls.Conn) http.RoundTripper{},
+		},
+	}
+	req, _ := http.NewRequest(http.MethodGet, "https://"+rawLn.Addr().String()+"/collector.js", nil)
+	req.Header.Set("User-Agent", "Mozilla/5.0 Chrome/130.0.0.0 Safari/537.36")
+	resp, err := h1Client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+
+	fpHdr := <-capturedFP
+	parts := strings.Split(fpHdr, ".")
+	rawJSON, _ := base64.RawURLEncoding.DecodeString(parts[0])
+	var claims edgeFPPayload
+	if err := json.Unmarshal(rawJSON, &claims); err != nil {
+		t.Fatal(err)
+	}
+	if claims.JA4Mismatch || claims.HTTP2Mismatch {
+		t.Fatalf("expected AllowHTTP1+RelaxGREASE to sign clean header over H1, got %+v", claims)
+	}
+
+	// Healthcheck probe returns 0 against live /healthz when LISTEN_ADDR matches port.
+	_, port, _ := net.SplitHostPort(rawLn.Addr().String())
+	oldListen := os.Getenv("LISTEN_ADDR")
+	_ = os.Setenv("LISTEN_ADDR", "127.0.0.1:"+port)
+	if rc := runHealthcheck(); rc != 0 {
+		t.Fatalf("expected runHealthcheck() == 0, got %d", rc)
+	}
+	_ = os.Setenv("LISTEN_ADDR", oldListen)
 }

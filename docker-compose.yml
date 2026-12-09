@@ -11,32 +11,47 @@ services:
       EDGE_FP_SECRET: "${EDGE_FP_SECRET:?EDGE_FP_SECRET must be a 32-byte hex or base64 key}"
       ALLOWED_HOSTS: "${ALLOWED_HOSTS:-}"
       CANONICAL_HOST: "${CANONICAL_HOST:-}"
+      EDGE_ALLOW_HTTP1: "${EDGE_ALLOW_HTTP1:-0}"
+      EDGE_RELAX_GREASE: "${EDGE_RELAX_GREASE:-0}"
     volumes:
       - ./certs:/run/certs:ro
+    healthcheck:
+      test: ["CMD", "/edge-proxy", "--healthcheck"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
     depends_on:
-      - attestation
+      attestation:
+        condition: service_healthy
     networks:
       - edge_public
       - internal
     restart: unless-stopped
 
   attestation:
-    image: node:22-alpine
-    working_dir: /app
-    # Replace entrypoint/command with your production bootstrap configuring
-    # createServer({ adaptive }) / createRedisDeployment() + authorize/Passkeys
-    # (attestation/server.js refuses direct startup under NODE_ENV=production).
-    command: ["node", "attestation/server.js", "3100"]
+    build: .
     environment:
       NODE_ENV: "production"
+      PORT: "3100"
       TRUST_PROXY: "1"
-      ATTESTATION_STATE_MODE: "single-process"
+      ATTESTATION_STATE_MODE: "${ATTESTATION_STATE_MODE:-single-process}"
       EDGE_FP_SECRET: "${EDGE_FP_SECRET:?EDGE_FP_SECRET must be a 32-byte hex or base64 key}"
       ATTESTATION_KEY_PATH: "/run/secrets/attestation_key.json"
+      ATTESTATION_PREVIOUS_PUBKEY_PATH: "${ATTESTATION_PREVIOUS_PUBKEY_PATH:-}"
       ALLOWED_ORIGINS: "${ALLOWED_ORIGINS:-https://localhost:8443}"
+      ATTEST_ENDPOINT: "${ATTEST_ENDPOINT:-/attest}"
+      SESSION_MAX_PER_SUBNET: "${SESSION_MAX_PER_SUBNET:-15}"
+      RATE_LIMIT_MAX_REQ: "${RATE_LIMIT_MAX_REQ:-30}"
+      RATE_LIMIT_WINDOW_MS: "${RATE_LIMIT_WINDOW_MS:-60000}"
     volumes:
-      - ./:/app:ro
       - ./secrets:/run/secrets:ro
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3100/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
     networks:
       - internal
     restart: unless-stopped

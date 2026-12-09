@@ -13,6 +13,8 @@ sim/
 audit_bypass.cjs
 test_*.js
 **/test_*.js
+compiler/test_*.js
+attestation/test_*.js
 tests/
 FINDINGS.md
 findings_plan.md
@@ -20,6 +22,8 @@ FIX_PLAN.md
 security_report.md
 SECURITY_REMEDIATION.md
 bugs.md
+deployment_audit.md
+security_audit.md
 test-results.txt
 edge-proxy/
 docker-compose.yml

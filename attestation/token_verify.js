@@ -1,7 +1,7 @@
 "use strict";
 
 const crypto = require("node:crypto");
-const { publicKey } = require("./keys");
+const { publicKey, previousPublicKey } = require("./keys");
 const { maskIP } = require("./ip_mask");
 const { NonceCache } = require("./nonce_cache");
 
@@ -69,6 +69,9 @@ function verifyToken(token, opts = {}) {
   let sigValid;
   try {
     sigValid = crypto.verify(null, signingInput, publicKey, signature);
+    if (!sigValid && previousPublicKey) {
+      sigValid = crypto.verify(null, signingInput, previousPublicKey, signature);
+    }
   } catch {
     return fail("signature verification threw");
   }

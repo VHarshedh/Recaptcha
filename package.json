@@ -11,6 +11,7 @@
     "!compiler/test_*.js",
     "client/",
     "pow/",
+    "bin/",
     "!**/__pycache__/**",
     "pow_verifier.js",
     "pow_verifier.py",

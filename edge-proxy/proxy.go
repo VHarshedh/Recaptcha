@@ -37,6 +37,8 @@ type edgeFPPayload struct {
 type proxyOptions struct {
 	AllowedHosts  []string
 	CanonicalHost string
+	AllowHTTP1    bool
+	RelaxGREASE   bool
 }
 
 type edgeConfig struct {
@@ -187,13 +189,17 @@ func isAllowedHost(reqHost string, allowed []string) bool {
 }
 
 func evaluateMismatches(ua string, protoMajor int, info ClientHelloInfo) (ja4Mismatch bool, http2Mismatch bool) {
+	return evaluateMismatchesWithOptions(ua, protoMajor, info, proxyOptions{})
+}
+
+func evaluateMismatchesWithOptions(ua string, protoMajor int, info ClientHelloInfo, opts proxyOptions) (ja4Mismatch bool, http2Mismatch bool) {
 	claimsBlinkOrSafari := strings.Contains(ua, "Chrome/") || strings.Contains(ua, "Safari/")
 	claimsModernBrowser := claimsBlinkOrSafari || strings.Contains(ua, "Firefox/")
 
-	if !info.Parsed || !claimsModernBrowser || (claimsBlinkOrSafari && !info.HasGREASE) {
+	if !info.Parsed || !claimsModernBrowser || (!opts.RelaxGREASE && claimsBlinkOrSafari && !info.HasGREASE) {
 		ja4Mismatch = true
 	}
-	if protoMajor < 2 || !info.Parsed || !info.SupportsH2 {
+	if !info.Parsed || (!opts.AllowHTTP1 && (protoMajor < 2 || !info.SupportsH2)) {
 		http2Mismatch = true
 	}
 	return ja4Mismatch, http2Mismatch
@@ -246,7 +252,7 @@ func newReverseProxyWithOptions(upstream *url.URL, secret []byte, nowFn func() t
 			if fpHash == "" {
 				fpHash = sha256HexPrefix("missing-clienthello", 16)
 			}
-			ja4Mismatch, http2Mismatch := evaluateMismatches(pr.In.UserAgent(), pr.In.ProtoMajor, info)
+			ja4Mismatch, http2Mismatch := evaluateMismatchesWithOptions(pr.In.UserAgent(), pr.In.ProtoMajor, info, opts)
 
 			reqPath := pr.Out.URL.EscapedPath()
 			if reqPath == "" {
@@ -280,11 +286,14 @@ func newReverseProxyWithOptions(upstream *url.URL, secret []byte, nowFn func() t
 		},
 	}
 
-	if len(normalizedAllowed) == 0 {
-		return rp
-	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !isAllowedHost(r.Host, normalizedAllowed) {
+		if r.Method == http.MethodGet && r.URL.Path == "/healthz" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+			return
+		}
+		if len(normalizedAllowed) > 0 && !isAllowedHost(r.Host, normalizedAllowed) {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusMisdirectedRequest)
 			_, _ = w.Write([]byte(`{"error":"host not allowed"}`))
@@ -292,6 +301,11 @@ func newReverseProxyWithOptions(upstream *url.URL, secret []byte, nowFn func() t
 		}
 		rp.ServeHTTP(w, r)
 	})
+}
+
+func parseBoolEnv(name string) bool {
+	v := strings.TrimSpace(os.Getenv(name))
+	return v == "1" || strings.EqualFold(v, "true")
 }
 
 func loadConfigFromEnv() (listenAddr string, upstream *url.URL, cert tls.Certificate, secret []byte, err error) {
@@ -348,6 +362,8 @@ func loadEdgeConfigFromEnv() (edgeConfig, error) {
 		Options: proxyOptions{
 			AllowedHosts:  allowedHosts,
 			CanonicalHost: canonicalHost,
+			AllowHTTP1:    parseBoolEnv("EDGE_ALLOW_HTTP1"),
+			RelaxGREASE:   parseBoolEnv("EDGE_RELAX_GREASE"),
 		},
 	}, nil
 }
