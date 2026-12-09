@@ -43,10 +43,11 @@ if (configuredEdgeSecret && process.env.TRUST_PROXY !== "1") {
 }
 const origins = new Set(allowedOrigins.map(value => { const origin = normalizeOrigin(value); if (!origin) throw new Error("invalid allowed origin"); return origin; }));
 const collectorMiddleware = createMiddleware({ attestEndpoint: "/attest", sessionStore });
+const verifiedEdgeChecks = new WeakMap();
 
-function noteTokenIssuance(result, req) {
+async function noteTokenIssuance(result, req) {
   if (!result || (result.status !== "passed" && typeof result.token !== "string")) return;
-  const stats = monitor.recordIssuance();
+  const stats = await monitor.recordIssuance();
   if (stats.burst) {
     emitSecurityWarning(logger, "token_issuance_burst", {
       subnet: rateKey(req),
@@ -64,12 +65,17 @@ function noteTokenIssuance(result, req) {
 // POST /attest handler — mandatory ECDH decryption + server-verified PoW
 const handleAttest = createDecryptHandler(sessionStore, async (telemetry, req, res, headerCheck, session) => {
   const key = rateKey(req);
-  const effectiveHeaderCheck = (configuredEdgeSecret && process.env.TRUST_PROXY === "1")
-    ? mergeEdgeHeaderCheck(headerCheck, verifyEdgeFingerprint(req, configuredEdgeSecret, { requireRequestBinding: true }))
+  const edgeResult = verifiedEdgeChecks.has(req)
+    ? verifiedEdgeChecks.get(req)
+    : ((configuredEdgeSecret && process.env.TRUST_PROXY === "1")
+      ? verifyEdgeFingerprint(req, configuredEdgeSecret, { requireRequestBinding: true })
+      : null);
+  const effectiveHeaderCheck = edgeResult
+    ? mergeEdgeHeaderCheck(headerCheck, edgeResult)
     : headerCheck;
   const result = await adaptive.assess(telemetry, req, effectiveHeaderCheck, session, await rateLimiter.penalty(key));
   if (result.status === "passed") await rateLimiter.success(key);
-  noteTokenIssuance(result, req);
+  await noteTokenIssuance(result, req);
   return json(res, 200, result);
 }, async (req) => {
   const key = rateKey(req);
@@ -84,7 +90,7 @@ async function handleChallenge(req, res) {
     const body = JSON.parse((await readBody(req)).toString("utf8"));
     const result = await adaptive.verify(body, req);
     await rateLimiter.success(key);
-    noteTokenIssuance(result, req);
+    await noteTokenIssuance(result, req);
     return json(res, 200, result);
   } catch (err) {
     await rateLimiter.failure(key);
@@ -114,6 +120,7 @@ const server = http.createServer(async (req, res) => {
   res.setHeader("X-Content-Type-Options", "nosniff");
   res.setHeader("X-Frame-Options", "DENY");
   res.setHeader("Referrer-Policy", "no-referrer");
+  res.setHeader("Cross-Origin-Resource-Policy", "same-origin");
 
   const url = req.url?.split("?")[0];
   const isCollectorScript = req.method === "GET" && url === "/collector.js";
@@ -137,6 +144,12 @@ const server = http.createServer(async (req, res) => {
   }
 
   try {
+  const isProtectedEdgeRoute =
+    (url === "/collector.js" && req.method === "GET") ||
+    (url === "/attest" && req.method === "POST") ||
+    (url === "/attest/verify-challenge" && req.method === "POST") ||
+    (Boolean(passkeys) && Boolean(url?.startsWith("/passkeys/")) && req.method === "POST");
+
   if (["/collector.js", "/attest", "/attest/verify-challenge"].includes(url) || url?.startsWith("/passkeys/")) {
     const key = rateKey(req);
     const limit = await rateLimiter.check(key);
@@ -147,10 +160,35 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
+  if (isProtectedEdgeRoute && configuredEdgeSecret && process.env.TRUST_PROXY === "1") {
+    const key = rateKey(req);
+    const edgeCheck = verifyEdgeFingerprint(req, configuredEdgeSecret, { requireRequestBinding: true });
+    verifiedEdgeChecks.set(req, edgeCheck);
+    const cryptoOrBindingFailed =
+      !edgeCheck.signatureValid ||
+      !edgeCheck.fresh ||
+      edgeCheck.reason === "edge_fp_request_mismatch";
+    const challengeNetworkMismatch =
+      url === "/attest/verify-challenge" && edgeCheck.valid === false;
+    if (cryptoOrBindingFailed || challengeNetworkMismatch) {
+      await rateLimiter.failure(key);
+      emitSecurityWarning(logger, "edge_fingerprint_mismatch", {
+        subnet: key,
+        method: req.method,
+        path: url,
+        reason: edgeCheck.reason || "edge_fingerprint_invalid",
+        ja4Mismatch: Boolean(edgeCheck.ja4Mismatch),
+        http2Mismatch: Boolean(edgeCheck.http2Mismatch),
+        fpHash: typeof edgeCheck.fpHash === "string" ? edgeCheck.fpHash : undefined,
+      });
+      return json(res, 403, { error: "Edge fingerprint verification failed" });
+    }
+  }
+
     if (passkeys && url?.startsWith("/passkeys/") && req.method === "POST") {
       try {
         const pkOut = await passkeys.handle(url.slice(10), JSON.parse((await readBody(req)).toString("utf8")), req);
-        noteTokenIssuance(pkOut, req);
+        await noteTokenIssuance(pkOut, req);
         return json(res, 200, pkOut);
       }
       catch (err) {
@@ -160,7 +198,10 @@ const server = http.createServer(async (req, res) => {
         return json(res,403,{error:"Passkey request failed"});
       }
     }
-    if (url === "/collector.js" && req.method === "GET") return await collectorMiddleware(req, res);
+    if (url === "/collector.js" && req.method === "GET") {
+      res.setHeader("Cross-Origin-Resource-Policy", "cross-origin");
+      return await collectorMiddleware(req, res);
+    }
     if (url === "/attest/verify-challenge" && req.method === "POST") return await handleChallenge(req, res);
     if (url === "/attest" && req.method === "POST") return await handleAttest(req, res);
 

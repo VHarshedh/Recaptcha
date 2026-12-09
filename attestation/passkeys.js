@@ -7,6 +7,8 @@ const { maskIP, getClientIP } = require("./ip_mask");
 const { requestOrigin, requestHostOrigin, normalizeOrigin } = require("./origin");
 const {
   normalizeAllowedAaguids,
+  normalizeRevokedAaguids,
+  normalizeRevokedCertFingerprints,
   parseTrustedAttestationRoots,
   verifyHardwareAttestation,
 } = require("./passkey_attestation");
@@ -21,6 +23,8 @@ class Passkeys {
     requireHardwareBound = false,
     allowedAaguids = null,
     trustedAttestationRootsPem = null,
+    revokedCertFingerprints = null,
+    revokedAaguids = null,
   }) {
     if (!store || !origin || normalizeOrigin(origin)!==origin || new URL(origin).hostname!==rpID ||
         !Array.isArray(actions) || !actions.length || actions.some(action => typeof action !== "string" || !action || action.length > 128) ||
@@ -28,6 +32,8 @@ class Passkeys {
       throw new Error("Invalid passkey configuration");
     const normalizedAaguids = normalizeAllowedAaguids(allowedAaguids);
     const parsedRoots = parseTrustedAttestationRoots(trustedAttestationRootsPem);
+    const normalizedRevokedCerts = normalizeRevokedCertFingerprints(revokedCertFingerprints);
+    const normalizedRevokedAaguids = normalizeRevokedAaguids(revokedAaguids);
     if (requireHardwareBound && parsedRoots === null) {
       throw new Error("Hardware-bound passkeys require trustedAttestationRootsPem");
     }
@@ -44,6 +50,8 @@ class Passkeys {
       requireHardwareBound,
       allowedAaguids: normalizedAaguids,
       trustedAttestationRoots: parsedRoots,
+      revokedCertFingerprints: normalizedRevokedCerts,
+      revokedAaguids: normalizedRevokedAaguids,
     });
     // Shared Redis may serve multiple relying parties. Scope tickets, pending
     // challenges and credentials alike; client-provided IDs cannot select scope.
@@ -62,6 +70,8 @@ class Passkeys {
       requireHardwareBound: this.requireHardwareBound,
       allowedAaguids: this.allowedAaguids,
       trustedAttestationRoots: this.trustedAttestationRoots,
+      revokedCertFingerprints: this.revokedCertFingerprints,
+      revokedAaguids: this.revokedAaguids,
     });
   }
   async handle(path, body, req) {

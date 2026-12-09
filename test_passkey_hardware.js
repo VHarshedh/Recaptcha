@@ -377,7 +377,102 @@ async function runPasskeyHardwareTests() {
   assert.equal(loginRes.status, "passed");
   assert(verifyToken(loginRes.token, { action: "login", origin, host: origin, clientIP: "192.0.2.1" }).valid);
 
-  // 5. Verify createRedisDeployment forwards hardware passkey & edgeFpSecret options
+  // 4b. SEC-2: offline certificate SHA-256 & AAGUID revocation lists
+  const emptyRevService = new Passkeys({
+    store: createMemoryStore(),
+    rpID,
+    origin,
+    revokedCertFingerprints: [],
+    revokedAaguids: new Set(),
+  });
+  assert.equal(emptyRevService.revokedCertFingerprints, null);
+  assert.equal(emptyRevService.revokedAaguids, null);
+  assert.throws(() => new Passkeys({ store: createMemoryStore(), rpID, origin, revokedCertFingerprints: ["not-sha256"] }), /configuration/);
+  assert.throws(() => new Passkeys({ store: createMemoryStore(), rpID, origin, revokedAaguids: ["not-uuid"] }), /configuration/);
+
+  const leafFp = crypto.createHash("sha256").update(pki.leafDer).digest("hex");
+  const interFp = crypto.createHash("sha256").update(pki.interDer).digest("hex");
+
+  const revokedLeafSvc = new Passkeys({
+    store: createMemoryStore(),
+    rpID,
+    origin,
+    requireHardwareBound: true,
+    allowedAaguids: [allowedUuid],
+    trustedAttestationRootsPem: [pki.rootPem],
+    revokedCertFingerprints: [leafFp.toUpperCase()],
+  });
+  const revLeafReg = await buildRegistrationResponse(revokedLeafSvc, req, rpID, origin, {
+    fmt: "packed",
+    flags: 0x45,
+    aaguidBuf: pki.aaguidBuf,
+    x5c: [pki.leafDer, pki.interDer],
+    attPrivKey: pki.leafPrivKey,
+  });
+  await assert.rejects(() => revokedLeafSvc.handle("register/verify", revLeafReg.payload, req), /revoked/);
+
+  const revokedInterSvc = new Passkeys({
+    store: createMemoryStore(),
+    rpID,
+    origin,
+    requireHardwareBound: true,
+    allowedAaguids: [allowedUuid],
+    trustedAttestationRootsPem: [pki.rootPem],
+    revokedCertFingerprints: new Set([interFp]),
+  });
+  const revInterReg = await buildRegistrationResponse(revokedInterSvc, req, rpID, origin, {
+    fmt: "packed",
+    flags: 0x45,
+    aaguidBuf: pki.aaguidBuf,
+    x5c: [pki.leafDer, pki.interDer],
+    attPrivKey: pki.leafPrivKey,
+  });
+  await assert.rejects(() => revokedInterSvc.handle("register/verify", revInterReg.payload, req), /revoked/);
+
+  const revokedAaguidSvc = new Passkeys({
+    store: createMemoryStore(),
+    rpID,
+    origin,
+    requireHardwareBound: true,
+    allowedAaguids: [allowedUuid],
+    trustedAttestationRootsPem: [pki.rootPem],
+    revokedAaguids: [allowedUuid.toUpperCase()],
+  });
+  const revAaguidReg = await buildRegistrationResponse(revokedAaguidSvc, req, rpID, origin, {
+    fmt: "packed",
+    flags: 0x45,
+    aaguidBuf: pki.aaguidBuf,
+    x5c: [pki.leafDer, pki.interDer],
+    attPrivKey: pki.leafPrivKey,
+  });
+  await assert.rejects(() => revokedAaguidSvc.handle("register/verify", revAaguidReg.payload, req), /AAGUID has been revoked/);
+
+  // Only revokedCertFingerprints set (without requireHardwareBound/roots): inspects x5c if present, skips fmt="none"
+  const x5cOnlyReg = await buildRegistrationResponse(emptyRevService, req, rpID, origin, {
+    fmt: "packed",
+    flags: 0x45,
+    aaguidBuf: pki.aaguidBuf,
+    x5c: [pki.leafDer, pki.interDer],
+    attPrivKey: pki.leafPrivKey,
+  });
+  assert.throws(
+    () =>
+      verifyHardwareAttestation(
+        {
+          fmt: "packed",
+          aaguid: allowedUuid,
+          attestationObject: Buffer.from(x5cOnlyReg.payload.response.response.attestationObject, "base64url"),
+        },
+        { revokedCertFingerprints: [leafFp] }
+      ),
+    /revoked/
+  );
+  verifyHardwareAttestation(
+    { fmt: "none", aaguid: "00000000-0000-0000-0000-000000000000" },
+    { revokedCertFingerprints: [leafFp] }
+  );
+
+  // 5. Verify createRedisDeployment forwards hardware passkey, revocations, edgeFpSecret & RedisTelemetryMonitor options
   const origLoad = Module._load;
   Module._load = function (request, parent, isMain) {
     if (request === "redis") {
@@ -408,12 +503,19 @@ async function runPasskeyHardwareTests() {
       requireHardwareBound: true,
       allowedAaguids: [allowedUuid],
       trustedAttestationRootsPem: [pki.rootPem],
+      revokedCertFingerprints: [leafFp],
+      revokedAaguids: [otherUuid],
       edgeFpSecret: crypto.randomBytes(32),
+      tokenIssuanceAlertPerMinute: 42,
     });
     try {
       assert.equal(dep.passkeys.requireHardwareBound, true);
       assert(dep.passkeys.allowedAaguids.has(allowedUuid));
       assert.equal(dep.passkeys.trustedAttestationRoots.length, 1);
+      assert(dep.passkeys.revokedCertFingerprints.has(leafFp));
+      assert(dep.passkeys.revokedAaguids.has(otherUuid));
+      assert.equal(dep.monitor.distributed, true);
+      assert.equal(dep.monitor.issuanceLimitPerMinute, 42);
     } finally {
       await dep.close();
     }

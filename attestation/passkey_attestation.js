@@ -12,17 +12,47 @@ const crypto = require("node:crypto");
 const { decodeAttestationObject } = require("@simplewebauthn/server/helpers");
 
 const AAGUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const CERT_FINGERPRINT_PATTERN = /^[0-9a-f]{64}$/i;
 const MAX_X5C_CHAIN_LENGTH = 8;
 
-function normalizeAllowedAaguids(allowedAaguids) {
-  if (allowedAaguids === null || allowedAaguids === undefined) return null;
-  const list = allowedAaguids instanceof Set ? [...allowedAaguids] : allowedAaguids;
-  if (!Array.isArray(list) || list.length === 0) {
+function normalizeUuidList(rawList, { allowEmpty = false } = {}) {
+  if (rawList === null || rawList === undefined) return null;
+  if (!Array.isArray(rawList) && !(rawList instanceof Set)) {
+    throw new Error("Invalid passkey configuration");
+  }
+  const list = rawList instanceof Set ? [...rawList] : rawList;
+  if (list.length === 0) {
+    if (allowEmpty) return null;
     throw new Error("Invalid passkey configuration");
   }
   const normalized = new Set();
   for (const entry of list) {
     if (typeof entry !== "string" || !AAGUID_PATTERN.test(entry)) {
+      throw new Error("Invalid passkey configuration");
+    }
+    normalized.add(entry.toLowerCase());
+  }
+  return normalized;
+}
+
+function normalizeAllowedAaguids(allowedAaguids) {
+  return normalizeUuidList(allowedAaguids, { allowEmpty: false });
+}
+
+function normalizeRevokedAaguids(revokedAaguids) {
+  return normalizeUuidList(revokedAaguids, { allowEmpty: true });
+}
+
+function normalizeRevokedCertFingerprints(fingerprints) {
+  if (fingerprints === null || fingerprints === undefined) return null;
+  if (!Array.isArray(fingerprints) && !(fingerprints instanceof Set)) {
+    throw new Error("Invalid passkey configuration");
+  }
+  const list = fingerprints instanceof Set ? [...fingerprints] : fingerprints;
+  if (list.length === 0) return null;
+  const normalized = new Set();
+  for (const entry of list) {
+    if (typeof entry !== "string" || !CERT_FINGERPRINT_PATTERN.test(entry)) {
       throw new Error("Invalid passkey configuration");
     }
     normalized.add(entry.toLowerCase());
@@ -61,10 +91,13 @@ function isCertTemporallyValid(cert, nowMs) {
 /**
  * Verify an authenticator x5c chain offline via Node X509Certificate.
  */
-function verifyAttestationChain(x5c, trustedRoots, nowMs = Date.now()) {
+function verifyAttestationChain(x5c, trustedRoots, nowMs = Date.now(), { revokedCertFingerprints = null } = {}) {
   if (!Array.isArray(x5c) || x5c.length === 0 || x5c.length > MAX_X5C_CHAIN_LENGTH) {
     throw new Error("Invalid attestation certificate chain");
   }
+  const revokedSet = revokedCertFingerprints instanceof Set
+    ? (revokedCertFingerprints.size > 0 ? revokedCertFingerprints : null)
+    : normalizeRevokedCertFingerprints(revokedCertFingerprints);
   const certs = x5c.map((der) => {
     if (!(der instanceof Uint8Array) || der.byteLength === 0) {
       throw new Error("Invalid attestation certificate encoding");
@@ -78,6 +111,14 @@ function verifyAttestationChain(x5c, trustedRoots, nowMs = Date.now()) {
   const uniqueRaw = new Set(certs.map((c) => c.raw.toString("hex")));
   if (uniqueRaw.size !== certs.length) {
     throw new Error("Duplicate certificate in attestation chain");
+  }
+  if (revokedSet !== null) {
+    for (const cert of certs) {
+      const fp = crypto.createHash("sha256").update(cert.raw).digest("hex").toLowerCase();
+      if (revokedSet.has(fp)) {
+        throw new Error("Attestation certificate has been revoked");
+      }
+    }
   }
   for (const cert of certs) {
     if (!isCertTemporallyValid(cert, nowMs)) {
@@ -115,12 +156,26 @@ function verifyAttestationChain(x5c, trustedRoots, nowMs = Date.now()) {
 }
 
 /**
- * Enforce configured hardware-bound device flags, AAGUID allowlist, and x5c root policy.
+ * Enforce configured hardware-bound device flags, AAGUID allowlist, revocations, and x5c root policy.
  */
 function verifyHardwareAttestation(
   info,
-  { requireHardwareBound = false, allowedAaguids = null, trustedAttestationRoots = null } = {}
+  {
+    requireHardwareBound = false,
+    allowedAaguids = null,
+    trustedAttestationRoots = null,
+    revokedCertFingerprints = null,
+    revokedAaguids = null,
+  } = {}
 ) {
+  const revokedCertSet = revokedCertFingerprints instanceof Set
+    ? (revokedCertFingerprints.size > 0 ? revokedCertFingerprints : null)
+    : normalizeRevokedCertFingerprints(revokedCertFingerprints);
+  const revokedAaguidSet = revokedAaguids instanceof Set
+    ? (revokedAaguids.size > 0 ? revokedAaguids : null)
+    : normalizeRevokedAaguids(revokedAaguids);
+  const normalizedAaguid = typeof info.aaguid === "string" ? info.aaguid.toLowerCase() : "";
+
   if (requireHardwareBound) {
     if (trustedAttestationRoots === null) {
       throw new Error("Hardware-bound registration requires trustedAttestationRoots");
@@ -132,9 +187,11 @@ function verifyHardwareAttestation(
       throw new Error("Hardware-bound registration requires direct attestation");
     }
   }
+  if (revokedAaguidSet !== null && normalizedAaguid && revokedAaguidSet.has(normalizedAaguid)) {
+    throw new Error("Authenticator AAGUID has been revoked");
+  }
   if (allowedAaguids !== null) {
-    const normalized = typeof info.aaguid === "string" ? info.aaguid.toLowerCase() : "";
-    if (!allowedAaguids.has(normalized)) {
+    if (!allowedAaguids.has(normalizedAaguid)) {
       throw new Error("Authenticator AAGUID is not allowed");
     }
   }
@@ -144,12 +201,24 @@ function verifyHardwareAttestation(
     if (!Array.isArray(x5c) || x5c.length === 0) {
       throw new Error("Hardware-bound registration requires x5c attestation certificate chain");
     }
-    verifyAttestationChain(x5c, trustedAttestationRoots);
+    verifyAttestationChain(x5c, trustedAttestationRoots, Date.now(), {
+      revokedCertFingerprints: revokedCertSet,
+    });
+  } else if (revokedCertSet !== null && info.fmt !== "none" && info.attestationObject) {
+    const decoded = decodeAttestationObject(info.attestationObject);
+    const x5c = decoded?.get("attStmt")?.get("x5c");
+    if (Array.isArray(x5c) && x5c.length > 0) {
+      verifyAttestationChain(x5c, null, Date.now(), {
+        revokedCertFingerprints: revokedCertSet,
+      });
+    }
   }
 }
 
 module.exports = {
   normalizeAllowedAaguids,
+  normalizeRevokedAaguids,
+  normalizeRevokedCertFingerprints,
   parseTrustedAttestationRoots,
   verifyAttestationChain,
   verifyHardwareAttestation,

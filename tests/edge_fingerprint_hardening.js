@@ -126,9 +126,10 @@ function makeValidTelemetry(ua) {
   };
 }
 
-async function sendEncryptedAttest(base, sessionStore, getCapturedSid, hdrs, ua, extra = {}) {
-  const col = await fetch(`${base}/collector.js`, { headers: hdrs });
+async function sendEncryptedAttest(base, sessionStore, getCapturedSid, hdrs, ua, extra = {}, collectorExtra = {}) {
+  const col = await fetch(`${base}/collector.js`, { headers: { ...hdrs, ...collectorExtra } });
   assert.equal(col.status, 200);
+  assert.equal(col.headers.get("cross-origin-resource-policy"), "cross-origin");
   const sid = getCapturedSid();
   const sess = sessionStore._map.get(sid);
   sess.createdAt = Date.now() - 2500;
@@ -288,9 +289,11 @@ async function testEdgeFingerprintHardening() {
 
     const sessionStore = new SessionStore(100, 300_000, 100);
     let capturedSid = null;
+    let sessionSetCount = 0;
     const realSet = sessionStore.set.bind(sessionStore);
     sessionStore.set = (sid, val, resId) => {
       capturedSid = sid;
+      sessionSetCount += 1;
       return realSet(sid, val, resId);
     };
     const e2eLogs = [];
@@ -299,9 +302,17 @@ async function testEdgeFingerprintHardening() {
       authorize: () => true,
       logger: (entry) => e2eLogs.push(entry),
     });
+    let passkeyHandleCalls = 0;
+    const stubPasskeys = {
+      async handle(route) {
+        passkeyHandleCalls += 1;
+        return { ok: true, route };
+      },
+    };
     const server = createServer({
       sessionStore,
       adaptive: e2eAdaptive,
+      passkeys: stubPasskeys,
       logger: (entry) => e2eLogs.push(entry),
       rateLimiter: new RateLimiter({ maxRequests: 100, failureLimit: 50 }),
     });
@@ -319,6 +330,13 @@ async function testEdgeFingerprintHardening() {
       };
 
       const targetHost = new URL(base).host.toLowerCase();
+      const collectorClaims = {
+        ...baseClaims,
+        method: "GET",
+        path: "/collector.js",
+        host: targetHost,
+        ip: "198.51.100.42",
+      };
       const boundClaims = {
         ...baseClaims,
         method: "POST",
@@ -326,81 +344,146 @@ async function testEdgeFingerprintHardening() {
         host: targetHost,
         ip: "198.51.100.42",
       };
+      const signCollectorHdr = (overrides = {}) => ({
+        "x-edge-fp": signEdgeFingerprint({ ...collectorClaims, ...overrides }, secret, { now: Date.now() }),
+      });
 
-      // Valid request-bound header passes and issues signed token
+      // SEC-4: CORP headers across API / static endpoints
+      const healthRes = await fetch(`${base}/health`, { headers: hdrs });
+      assert.equal(healthRes.status, 200);
+      assert.equal(healthRes.headers.get("cross-origin-resource-policy"), "same-origin");
+
+      // Valid request-bound header passes and issues signed token (run before intentional 403 failures trigger IP rate-limiter penalty)
       const validEdgeHdr = signEdgeFingerprint(boundClaims, secret, { now: Date.now() });
-      const passRes = await sendEncryptedAttest(base, sessionStore, () => capturedSid, hdrs, ua, { "x-edge-fp": validEdgeHdr });
+      const passRes = await sendEncryptedAttest(base, sessionStore, () => capturedSid, hdrs, ua, { "x-edge-fp": validEdgeHdr }, signCollectorHdr());
       assert.equal(passRes.status, 200);
       assert.equal(passRes.json.status, "passed");
       assert(passRes.json.score >= 0.70);
       assert(verifyToken(passRes.json.token, { action: "login", origin: base, host: base, clientIP: "198.51.100.42" }).valid);
 
-      // Unbound X-Edge-FP (missing method/path/host/ip) fails closed when server requires request binding
+      // SEC-1: GET /collector.js rejects missing, tampered, expired, and wrong-path X-Edge-FP with 403 BEFORE compiling
+      const setsBeforeBlocked = sessionSetCount;
+      for (const badCollectorHdrs of [
+        {},
+        { "x-edge-fp": tamperedSig },
+        { "x-edge-fp": signEdgeFingerprint({ ...collectorClaims, ts: Date.now() - 35_000 }, secret) },
+        { "x-edge-fp": signEdgeFingerprint(boundClaims, secret, { now: Date.now() }) },
+      ]) {
+        const blockedCol = await fetch(`${base}/collector.js`, { headers: { ...hdrs, ...badCollectorHdrs } });
+        assert.equal(blockedCol.status, 403);
+        assert.equal(blockedCol.headers.get("cross-origin-resource-policy"), "same-origin");
+      }
+      assert.equal(sessionSetCount, setsBeforeBlocked, "GET /collector.js 403 must bypass compiler/session creation");
+
+      // Valid-HMAC header with ja4Mismatch still flows on GET /collector.js (for step_up_visual flow)
+      const mismatchCol = await fetch(`${base}/collector.js`, {
+        headers: { ...hdrs, ...signCollectorHdr({ ja4Mismatch: true, http2Mismatch: true }) },
+      });
+      assert.equal(mismatchCol.status, 200);
+      assert.equal(mismatchCol.headers.get("cross-origin-resource-policy"), "cross-origin");
+
+      // SEC-1: POST /attest/verify-challenge rejects both missing/invalid X-Edge-FP and ja4Mismatch/http2Mismatch with 403
+      const challengeClaims = { ...boundClaims, path: "/attest/verify-challenge" };
+      for (const chEdgeHdr of [
+        {},
+        { "x-edge-fp": tamperedSig },
+        { "x-edge-fp": signEdgeFingerprint({ ...challengeClaims, ja4Mismatch: true }, secret, { now: Date.now() }) },
+      ]) {
+        const chRes = await fetch(`${base}/attest/verify-challenge`, {
+          method: "POST",
+          headers: { ...hdrs, origin: base, "content-type": "application/json", ...chEdgeHdr },
+          body: "{}",
+        });
+        assert.equal(chRes.status, 403);
+        assert.equal(chRes.headers.get("cross-origin-resource-policy"), "same-origin");
+      }
+
+      // SEC-1: POST /passkeys/* rejects missing/invalid/mismatched X-Edge-FP with 403 before passkeys.handle,
+      // while allowing valid-HMAC ja4Mismatch through to passkeys handler.
+      const passkeyClaims = { ...boundClaims, path: "/passkeys/authenticate/options" };
+      const callsBefore = passkeyHandleCalls;
+      for (const pkEdgeHdr of [{}, { "x-edge-fp": tamperedSig }, { "x-edge-fp": signEdgeFingerprint(boundClaims, secret) }]) {
+        const pkBad = await fetch(`${base}/passkeys/authenticate/options`, {
+          method: "POST",
+          headers: { ...hdrs, origin: base, "content-type": "application/json", ...pkEdgeHdr },
+          body: "{}",
+        });
+        assert.equal(pkBad.status, 403);
+      }
+      assert.equal(passkeyHandleCalls, callsBefore);
+      const pkAllowedWithMismatch = await fetch(`${base}/passkeys/authenticate/options`, {
+        method: "POST",
+        headers: {
+          ...hdrs,
+          origin: base,
+          "content-type": "application/json",
+          "x-edge-fp": signEdgeFingerprint({ ...passkeyClaims, ja4Mismatch: true }, secret, { now: Date.now() }),
+        },
+        body: "{}",
+      });
+      assert.equal(pkAllowedWithMismatch.status, 200);
+      assert.equal(passkeyHandleCalls, callsBefore + 1);
+
+      // Unbound X-Edge-FP (missing method/path/host/ip) fails closed with 403 at router
       const unboundHdr = signEdgeFingerprint(baseClaims, secret, { now: Date.now() });
-      const unboundRes = await sendEncryptedAttest(base, sessionStore, () => capturedSid, hdrs, ua, { "x-edge-fp": unboundHdr });
-      assert.equal(unboundRes.json.status, "step_up_visual");
-      assert(unboundRes.json.score <= 0.10);
+      const unboundRes = await sendEncryptedAttest(base, sessionStore, () => capturedSid, hdrs, ua, { "x-edge-fp": unboundHdr }, signCollectorHdr());
+      assert.equal(unboundRes.status, 403);
       assert.equal(unboundRes.json.token, undefined);
 
-      // Replaying X-Edge-FP minted for GET /collector.js onto POST /attest fails with edge_fp_request_mismatch
+      // Replaying X-Edge-FP minted for GET /collector.js onto POST /attest fails with 403 + edge_fp_request_mismatch
       const collectorHdr = signEdgeFingerprint({
         ...boundClaims,
         method: "GET",
         path: "/collector.js",
       }, secret, { now: Date.now() });
-      const wrongEndpointRes = await sendEncryptedAttest(base, sessionStore, () => capturedSid, hdrs, ua, { "x-edge-fp": collectorHdr });
-      assert.equal(wrongEndpointRes.json.status, "step_up_visual");
-      assert(wrongEndpointRes.json.score <= 0.10);
+      const wrongEndpointRes = await sendEncryptedAttest(base, sessionStore, () => capturedSid, hdrs, ua, { "x-edge-fp": collectorHdr }, signCollectorHdr());
+      assert.equal(wrongEndpointRes.status, 403);
       assert.equal(wrongEndpointRes.json.token, undefined);
 
-      // Replaying X-Edge-FP from another Host fails with edge_fp_request_mismatch
+      // Replaying X-Edge-FP from another Host fails with 403 + edge_fp_request_mismatch
       const wrongHostHdr = signEdgeFingerprint({
         ...boundClaims,
         host: "other.example",
       }, secret, { now: Date.now() });
-      const wrongHostRes = await sendEncryptedAttest(base, sessionStore, () => capturedSid, hdrs, ua, { "x-edge-fp": wrongHostHdr });
-      assert.equal(wrongHostRes.json.status, "step_up_visual");
-      assert(wrongHostRes.json.score <= 0.10);
+      const wrongHostRes = await sendEncryptedAttest(base, sessionStore, () => capturedSid, hdrs, ua, { "x-edge-fp": wrongHostHdr }, signCollectorHdr());
+      assert.equal(wrongHostRes.status, 403);
       assert.equal(wrongHostRes.json.token, undefined);
 
-      // Replaying X-Edge-FP from another client IP fails with edge_fp_request_mismatch
+      // Replaying X-Edge-FP from another client IP fails with 403 + edge_fp_request_mismatch
       const wrongIpHdr = signEdgeFingerprint({
         ...boundClaims,
         ip: "203.0.113.99",
       }, secret, { now: Date.now() });
-      const wrongIpRes = await sendEncryptedAttest(base, sessionStore, () => capturedSid, hdrs, ua, { "x-edge-fp": wrongIpHdr });
-      assert.equal(wrongIpRes.json.status, "step_up_visual");
-      assert(wrongIpRes.json.score <= 0.10);
+      const wrongIpRes = await sendEncryptedAttest(base, sessionStore, () => capturedSid, hdrs, ua, { "x-edge-fp": wrongIpHdr }, signCollectorHdr());
+      assert.equal(wrongIpRes.status, 403);
       assert.equal(wrongIpRes.json.token, undefined);
       assert(e2eLogs.some((e) => e.event === "edge_fingerprint_mismatch" && e.reason === "edge_fp_request_mismatch"));
 
-      // Missing header fails closed to step_up_visual and logs edge_fingerprint_mismatch
-      const missingRes = await sendEncryptedAttest(base, sessionStore, () => capturedSid, hdrs, ua);
-      assert.equal(missingRes.json.status, "step_up_visual");
-      assert(missingRes.json.score <= 0.10);
+      // Missing header fails closed with 403 and logs edge_fingerprint_mismatch
+      const missingRes = await sendEncryptedAttest(base, sessionStore, () => capturedSid, hdrs, ua, {}, signCollectorHdr());
+      assert.equal(missingRes.status, 403);
       assert.equal(missingRes.json.token, undefined);
 
-      // Tampered HMAC header fails closed
-      const tamperedRes = await sendEncryptedAttest(base, sessionStore, () => capturedSid, hdrs, ua, { "x-edge-fp": tamperedSig });
-      assert.equal(tamperedRes.json.status, "step_up_visual");
-      assert(tamperedRes.json.score <= 0.10);
+      // Tampered HMAC header fails closed with 403
+      const tamperedRes = await sendEncryptedAttest(base, sessionStore, () => capturedSid, hdrs, ua, { "x-edge-fp": tamperedSig }, signCollectorHdr());
+      assert.equal(tamperedRes.status, 403);
       assert.equal(tamperedRes.json.token, undefined);
 
-      // Expired header fails closed
+      // Expired header fails closed with 403
       const staleHdr = signEdgeFingerprint({ ...boundClaims, ts: Date.now() - 35_000 }, secret);
-      const staleRes = await sendEncryptedAttest(base, sessionStore, () => capturedSid, hdrs, ua, { "x-edge-fp": staleHdr });
-      assert.equal(staleRes.json.status, "step_up_visual");
-      assert(staleRes.json.score <= 0.10);
+      const staleRes = await sendEncryptedAttest(base, sessionStore, () => capturedSid, hdrs, ua, { "x-edge-fp": staleHdr }, signCollectorHdr());
+      assert.equal(staleRes.status, 403);
       assert.equal(staleRes.json.token, undefined);
 
-      // Mismatched JA4 / HTTP2 flags fail closed and emit structured warning
+      // Valid-HMAC mismatched JA4 / HTTP2 flags still flow through GET /collector.js -> POST /attest and clamp <= 0.10
       const mismatchHdr = signEdgeFingerprint({
         ...boundClaims,
         ts: Date.now(),
         ja4Mismatch: true,
         http2Mismatch: true,
       }, secret);
-      const mismatchRes = await sendEncryptedAttest(base, sessionStore, () => capturedSid, hdrs, ua, { "x-edge-fp": mismatchHdr });
+      const mismatchRes = await sendEncryptedAttest(base, sessionStore, () => capturedSid, hdrs, ua, { "x-edge-fp": mismatchHdr }, signCollectorHdr({ ja4Mismatch: true, http2Mismatch: true }));
+      assert.equal(mismatchRes.status, 200);
       assert.equal(mismatchRes.json.status, "step_up_visual");
       assert(mismatchRes.json.score <= 0.10);
       assert.equal(mismatchRes.json.token, undefined);

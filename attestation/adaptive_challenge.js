@@ -76,7 +76,7 @@ class AdaptiveChallenge {
         });
       }
     }
-    const fp = this.monitor.recordFingerprint(telemetry, ipSubnet);
+    const fp = await this.monitor.recordFingerprint(telemetry, ipSubnet);
     if (fp.repeated) {
       emitSecurityWarning(this.logger, "repeated_telemetry_fingerprint", {
         subnet: ipSubnet,

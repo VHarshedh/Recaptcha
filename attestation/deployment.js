@@ -1,7 +1,8 @@
 "use strict";
 const { emitSecurityWarning } = require("./security_log");
+const { parsePositiveIntEnv } = require("./http_utils");
 
-async function createRedisDeployment({url=process.env.REDIS_URL,encryptionKey,challengeSecret,rpID,origin,allowedOrigins=[],authorize=null,authBypass=null,logger=null,requireHardwareBound=false,allowedAaguids=null,trustedAttestationRootsPem=null,edgeFpSecret=undefined}={}) {
+async function createRedisDeployment({url=process.env.REDIS_URL,encryptionKey,challengeSecret,rpID,origin,allowedOrigins=[],authorize=null,authBypass=null,logger=null,requireHardwareBound=false,allowedAaguids=null,trustedAttestationRootsPem=null,revokedCertFingerprints=null,revokedAaguids=null,edgeFpSecret=undefined,tokenIssuanceAlertPerMinute=parsePositiveIntEnv("ATTESTATION_ISSUANCE_ALERT_PER_MIN", 100)}={}) {
   if (!url || !Buffer.isBuffer(challengeSecret) || challengeSecret.length!==32) throw new Error("Redis URL and shared 32-byte challenge secret required");
   if (!Buffer.isBuffer(encryptionKey) || encryptionKey.length !== 32 || require("./origin").normalizeOrigin(origin) !== origin || !origin || new URL(origin).hostname !== rpID) throw new Error("Invalid deployment configuration");
   const {createClient}=require("redis");
@@ -11,19 +12,20 @@ async function createRedisDeployment({url=process.env.REDIS_URL,encryptionKey,ch
   await client.connect();
   const policy=await client.configGet("maxmemory-policy");
   if (policy["maxmemory-policy"]!=="noeviction") { await client.quit(); throw new Error("Redis noeviction policy required for replay protection"); }
-  const {RedisState}=require("./redis_state"),{RedisSessions,RedisRateLimiter}=require("./redis_adapters");
+  const {RedisState}=require("./redis_state"),{RedisSessions,RedisRateLimiter,RedisTelemetryMonitor}=require("./redis_adapters");
   const state=new RedisState(client,{encryptionKey});
   const {Passkeys}=require("./passkeys"),{AdaptiveChallenge}=require("./adaptive_challenge");
-  const passkeys=new Passkeys({store:state,rpID,origin,requireHardwareBound,allowedAaguids,trustedAttestationRootsPem});
+  const passkeys=new Passkeys({store:state,rpID,origin,requireHardwareBound,allowedAaguids,trustedAttestationRootsPem,revokedCertFingerprints,revokedAaguids});
   const sessions=new RedisSessions(state);
-  const adaptiveOpts={secret:challengeSecret};
+  const monitor=new RedisTelemetryMonitor(state,{issuanceLimitPerMinute:tokenIssuanceAlertPerMinute});
+  const adaptiveOpts={secret:challengeSecret,monitor};
   if (typeof logger==="function") adaptiveOpts.logger=logger;
   if (typeof authorize==="function") adaptiveOpts.authorize=authorize;
   if (typeof authBypass==="function") adaptiveOpts.authBypass=authBypass;
   if (typeof adaptiveOpts.authorize!=="function" && typeof adaptiveOpts.authBypass!=="function") adaptiveOpts.authorize=()=>false;
   const adaptive=new AdaptiveChallenge(new RedisSessions(state,{namespace:"challenges",ttl:60000}),adaptiveOpts);
-  const server=require("./server").createServer({sessionStore:sessions,adaptive,rateLimiter:new RedisRateLimiter(state),passkeys,allowedOrigins,logger,edgeFpSecret});
-  return {server,passkeys,nonceStore:state,close:async()=>{await new Promise(resolve=>server.close(resolve));await client.quit();}};
+  const server=require("./server").createServer({sessionStore:sessions,adaptive,rateLimiter:new RedisRateLimiter(state),passkeys,allowedOrigins,logger,edgeFpSecret,monitor,tokenIssuanceAlertPerMinute});
+  return {server,passkeys,nonceStore:state,monitor,close:async()=>{await new Promise(resolve=>server.close(resolve));await client.quit();}};
   } catch (error) { if (client.isOpen) client.destroy(); throw error; }
 }
 module.exports={createRedisDeployment};
