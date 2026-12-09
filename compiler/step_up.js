@@ -9,7 +9,7 @@ async function completeAttestation(result, sendStep) {
   try {
     if (result["status"] === "step_up_visual") modal = openVisualChallenge(result["rendering"], remainingMs);
     var work = solvePoW({ "challenge": result["pow"]["challenge"], "difficulty": result["pow"]["difficulty"],
-      "timeoutMs": remainingMs, "signal": controller["signal"] });
+      "domain": result["pow"]["domain"], "timeoutMs": remainingMs, "signal": controller["signal"] });
     var values = await Promise.all([work, modal ? modal["answer"] : Promise.resolve("")]);
     var verified = await sendStep({ "sessionId": result["sessionId"], "challengeId": result["challengeId"],
       "challengeToken": result["challengeToken"], "answer": values[1], "powSolution": values[0],

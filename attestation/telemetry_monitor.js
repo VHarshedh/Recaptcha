@@ -1,6 +1,7 @@
 "use strict";
 
 const crypto = require("node:crypto");
+const { getPolicy } = require("./policy");
 
 function cleanStr(v) {
   return typeof v === "string" && v.trim().length > 0 ? v.trim() : null;
@@ -42,9 +43,9 @@ function computeTelemetryFingerprint(payload) {
 class TelemetryMonitor {
   constructor({
     maxEntries = 2000,
-    windowMs = 300_000,
-    repeatThreshold = 3,
-    minSubnets = 2,
+    windowMs = getPolicy().monitor.windowMs,
+    repeatThreshold = getPolicy().monitor.repeatThreshold,
+    minSubnets = getPolicy().monitor.minSubnets,
     issuanceLimitPerMinute = 100,
     now = () => Date.now(),
   } = {}) {

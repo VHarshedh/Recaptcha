@@ -15,13 +15,9 @@ const { scorePoW } = require("./scoring/pow");
 const { validTelemetry } = require("./scoring/validation");
 const { hasContradictoryKinematicsCounts, analyzeTimeline } = require("./scoring/timeline");
 const { emitSecurityWarning } = require("./security_log");
+const { getPolicy } = require("./policy");
 
-const WEIGHTS = Object.freeze({
-  runtime:    0.30,
-  hardware:   0.20,
-  kinematics: 0.25,
-  pow:        0.25,
-});
+const WEIGHTS = getPolicy().weights;
 
 const SUM = Object.values(WEIGHTS).reduce((a, b) => a + b, 0);
 if (Math.abs(SUM - 1.0) > 1e-9) {

@@ -1,6 +1,7 @@
 "use strict";
 
 const { computeTelemetryFingerprint } = require("./telemetry_monitor");
+const { getPolicy } = require("./policy");
 
 const RECORD_FP_LUA = [
   'local count = redis.call("INCR", KEYS[1])',
@@ -40,10 +41,10 @@ class RedisTelemetryMonitor {
     state,
     {
       namespace = "monitor",
-      windowMs = 300_000,
+      windowMs = getPolicy().monitor.windowMs,
       issuanceWindowMs = 60_000,
-      repeatThreshold = 3,
-      minSubnets = 2,
+      repeatThreshold = getPolicy().monitor.repeatThreshold,
+      minSubnets = getPolicy().monitor.minSubnets,
       maxTrackedSubnets = undefined,
       issuanceLimitPerMinute = 100,
     } = {}

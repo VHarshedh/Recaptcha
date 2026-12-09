@@ -11,11 +11,12 @@
 "use strict";
 
 const crypto = require("node:crypto");
-const { createScratchpad, scratchSuffix } = require("./pow/scratchpad");
+const { createScratchpad, scratchSuffix, getPowDomain, normalizePowDomain } = require("./pow/scratchpad");
 // Precompute at issuance. Bounded to 8 MiB; cache misses safely reconstruct.
 const scratchpads = new Map();
-function hashPoW(challenge, nonce, pad = scratchpads.get(challenge) || createScratchpad(challenge)) {
-  return crypto.createHash("sha256").update(challenge + String(nonce) + scratchSuffix(pad, nonce)).digest();
+function hashPoW(challenge, nonce, pad = scratchpads.get(challenge) || createScratchpad(challenge), domain = getPowDomain()) {
+  const effectivePad = pad || scratchpads.get(challenge) || createScratchpad(challenge);
+  return crypto.createHash("sha256").update(challenge + String(nonce) + scratchSuffix(effectivePad, nonce, domain)).digest();
 }
 
 /* ------------------------------------------------------------------ */
@@ -106,6 +107,7 @@ function verifyPoW({
   difficulty,
   issuedAt,
   maxAgeMs = 60_000,
+  domain = getPowDomain(),
 }) {
   // ---- Input validation ------------------------------------------------
   if (typeof challenge !== "string" || challenge.length === 0 || challenge.length > 256) {
@@ -135,7 +137,13 @@ function verifyPoW({
   }
 
   // ---- Hash computation (single SHA-256) --------------------------------
-  const hashBuf = hashPoW(challenge, nonce);
+  let activeDomain;
+  try {
+    activeDomain = normalizePowDomain(domain);
+  } catch {
+    return { valid: false, reason: "invalid domain" };
+  }
+  const hashBuf = hashPoW(challenge, nonce, undefined, activeDomain);
   const hashHex = hashBuf.toString("hex");
 
   // ---- Leading zero-bit check -------------------------------------------
@@ -158,6 +166,7 @@ function verifyPoW({
 module.exports = {
   hashPoW,
   createScratchpad,
+  getPowDomain,
   generateChallenge,
   verifyPoW,
   countLeadingZeroBits,

@@ -36,6 +36,7 @@ const {
 const { testEdgeFingerprintHardening } = require("./tests/edge_fingerprint_hardening");
 const { testSecHardening } = require("./tests/sec_hardening");
 const { testDepHardening } = require("./tests/dep_hardening");
+const { testPublicConfigHardening } = require("./tests/public_config_hardening");
 const { runPasskeyHardwareTests } = require("./test_passkey_hardware");
 
 async function main() {
@@ -65,6 +66,7 @@ async function main() {
   await testEdgeFingerprintHardening();
   await testSecHardening();
   await testDepHardening();
+  await testPublicConfigHardening();
   await runPasskeyHardwareTests();
   console.log("All targeted regression checks for Fixes 1-5, Pass 2, and P0-P3 hardening passed");
 }

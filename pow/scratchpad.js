@@ -1,4 +1,20 @@
 "use strict";
+
+const DEFAULT_POW_DOMAIN = "cache64-v1";
+const POW_DOMAIN_PATTERN = /^[A-Za-z0-9._-]{1,64}$/;
+
+function normalizePowDomain(raw) {
+  if (raw === undefined || raw === null || raw === "") return DEFAULT_POW_DOMAIN;
+  if (typeof raw !== "string" || !POW_DOMAIN_PATTERN.test(raw)) {
+    throw new Error("Invalid ATTESTATION_POW_DOMAIN: expected 1-64 chars matching [A-Za-z0-9._-]");
+  }
+  return raw;
+}
+
+function getPowDomain() {
+  return normalizePowDomain(process.env.ATTESTATION_POW_DOMAIN);
+}
+
 // Fixed 64 KiB read-only pad per challenge; never mutated across nonce trials.
 function createScratchpad(challenge) {
   var pad = new Int32Array(16384), seed = 2166136261;
@@ -9,13 +25,20 @@ function createScratchpad(challenge) {
   }
   return pad;
 }
-function scratchSuffix(pad, nonce) {
+function scratchSuffix(pad, nonce, domain = getPowDomain()) {
+  const activeDomain = normalizePowDomain(domain);
   var x = (nonce | 0) ^ Math.floor(nonce / 4294967296), y = 0x6a09e667;
   for (var i = 0; i < 64; i++) {
     x = Math.imul(x ^ pad[(x ^ y) & 16383], 0x85ebca6b);
     x = (x << 13) | (x >>> 19);
     y = (Math.imul(y ^ x, 0xc2b2ae35) + i) | 0;
   }
-  return ":cache64-v1:" + (x >>> 0) + ":" + (y >>> 0);
+  return ":" + activeDomain + ":" + (x >>> 0) + ":" + (y >>> 0);
 }
-module.exports = { createScratchpad, scratchSuffix };
+module.exports = {
+  DEFAULT_POW_DOMAIN,
+  normalizePowDomain,
+  getPowDomain,
+  createScratchpad,
+  scratchSuffix,
+};

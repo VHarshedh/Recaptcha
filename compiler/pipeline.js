@@ -24,6 +24,7 @@ const { generateEphemeralKeyPair, generateClientECDHCode } = require("./ecdh_ses
 const { invariantHash, mixRuntimeState, executionCanary, executeProgram } = require("./runtime_state");
 const { ROOT_DIR, CLIENT_DIR, SOURCE_LIST, preprocess, readTemplate, clientTemplate } = require("./templates");
 const { createNameGenerator, generateFlattenedMain } = require("./codegen");
+const { getPowDomain, normalizePowDomain } = require("../pow/scratchpad");
 
 /**
  * Compile a unique polymorphic client bundle.
@@ -38,6 +39,7 @@ function compile(options = {}) {
     rawSourceOverride = null,
     powChallenge      = null,
     powDifficulty     = 16,
+    powDomain         = getPowDomain(),
   } = options;
 
   let activeChallenge = powChallenge;
@@ -46,6 +48,7 @@ function compile(options = {}) {
     activeChallenge = generateChallenge().challenge;
   }
   const activeDifficulty = Number.isInteger(powDifficulty) ? powDifficulty : 16;
+  const activeDomain = normalizePowDomain(powDomain);
 
   const nameGen = createNameGenerator();
 
@@ -98,7 +101,7 @@ function compile(options = {}) {
     hook:         nameGen(),
     ecdhFn:       ecdhFnName,
   };
-  rawSource += "\n\n" + generateFlattenedMain(mainNames, attestEndpoint, activeChallenge, activeDifficulty, vmSeed, stepConsts, program);
+  rawSource += "\n\n" + generateFlattenedMain(mainNames, attestEndpoint, activeChallenge, activeDifficulty, vmSeed, stepConsts, program, activeDomain);
 
   const strings      = extractStrings(rawSource);
   const xorKey       = generateKey(32);
@@ -126,6 +129,7 @@ function compile(options = {}) {
     pow: {
       challenge: activeChallenge,
       difficulty: activeDifficulty,
+      domain: activeDomain,
     },
     stats: {
       runtimeProgramDigest: crypto.createHash("sha256").update(JSON.stringify(program)).digest("hex"),

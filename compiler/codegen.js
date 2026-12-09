@@ -29,7 +29,7 @@ function createNameGenerator() {
  * Generate the main collector function with a switch-dispatch control
  * flow (flattened). All property accesses use bracket notation.
  */
-function generateFlattenedMain(names, endpoint, powChallenge, powDifficulty, vmSeed, stepConsts, program) {
+function generateFlattenedMain(names, endpoint, powChallenge, powDifficulty, vmSeed, stepConsts, program, powDomain = "cache64-v1") {
   const caseValues = [];
   for (let i = 0; i < 8; i++) caseValues.push(crypto.randomInt(10, 9999));
   const caseSet = new Set(caseValues);
@@ -58,7 +58,8 @@ if (${names.kinRef} && typeof ${names.kinRef}["start"] === "function") {
 
 var ${names.powPromise} = solvePoW({
   "challenge": "${powChallenge}",
-  "difficulty": ${powDifficulty}
+  "difficulty": ${powDifficulty},
+  "domain": "${powDomain}"
 });
 
 async function ${names.mainFn}(${names.actionParam}) {

@@ -5,6 +5,10 @@
 *.pem
 *.pfx
 *.p12
+*.policy.json
+*.font.json
+secrets/
+certs/
 node_modules
 __pycache__
 tmp

@@ -76,3 +76,10 @@ temp/
 *.swo
 *~
 sim/
+
+# Private Keys, Policy & Glyph Configs
+secrets/
+certs/
+*.policy.json
+*.font.json
+sim/ephemeral_signing_key.json

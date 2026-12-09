@@ -9,8 +9,22 @@ const { collectorEmbeddingOrigin } = require("../attestation/origin");
 const { compileAsync } = require("./compile_async");
 const { decryptTelemetry, validateEnvelope } = require("./ecdh_session");
 const { generateChallenge, verifyPoW } = require("../pow_verifier");
+const { getPowDomain } = require("../pow/scratchpad");
 const { maskIP, getClientIP } = require("../attestation/ip_mask");
 const { SessionStore } = require("./session_store");
+
+function parsePowDifficultyEnv() {
+  const raw = process.env.POW_DIFFICULTY;
+  if (raw === undefined || raw === "") return 16;
+  if (!/^\d+$/.test(raw)) {
+    throw new Error("Invalid POW_DIFFICULTY: expected integer in [12, 24]");
+  }
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isSafeInteger(parsed) || parsed < 12 || parsed > 24) {
+    throw new Error("Invalid POW_DIFFICULTY: expected integer in [12, 24]");
+  }
+  return parsed;
+}
 
 /**
  * Create an HTTP handler that serves a unique polymorphic bundle on every request.
@@ -20,7 +34,12 @@ function createMiddleware(opts = {}) {
     attestEndpoint = "/attest",
     deadCodeBlocks = 8,
     sessionStore   = new SessionStore(),
+    powDifficulty  = parsePowDifficultyEnv(),
+    powDomain      = getPowDomain(),
   } = opts;
+  if (!Number.isInteger(powDifficulty) || powDifficulty < 12 || powDifficulty > 24) {
+    throw new Error("Invalid powDifficulty: expected integer in [12, 24]");
+  }
 
   async function handler(req, res, next) {
     let reservationId = null;
@@ -37,13 +56,14 @@ function createMiddleware(opts = {}) {
         return res.end("Session capacity reached");
       }
       const { challenge, issuedAt } = generateChallenge();
-      const difficulty = 16;
+      const difficulty = powDifficulty;
 
       const { bundle, buildId, ecdhKeyPair, stats, expectedVmState } = await compileAsync({
         attestEndpoint,
         deadCodeBlocks,
         powChallenge: challenge,
         powDifficulty: difficulty,
+        powDomain,
       });
 
       if (ecdhKeyPair) {
@@ -56,7 +76,7 @@ function createMiddleware(opts = {}) {
           ipSubnet: subnet,
           headerProfile,
           createdAt: Date.now(),
-          pow: { challenge, difficulty, issuedAt },
+          pow: { challenge, difficulty, domain: powDomain, issuedAt },
         }, reservationId);
         reservationId = null;
         if (!stored) {
@@ -213,6 +233,7 @@ function createDecryptHandler(sessionStore, onTelemetry, onFailure = () => {}) {
           nonce: clientPoW.nonce,
           difficulty: expectedDifficulty,
           issuedAt,
+          domain: session.pow?.domain || getPowDomain(),
         });
       }
 

@@ -5,6 +5,7 @@
 "use strict";
 
 const { countInteractions } = require("./utils");
+const { getPolicy } = require("../policy");
 
 function estimateTypingSpanMs(kinematics) {
   let maxSpan = 0;
@@ -54,11 +55,12 @@ function analyzeTimeline(payload, sessionAgeMs) {
   const powDurationMs =
     Number.isFinite(payload.pow?.durationMs) && payload.pow.durationMs >= 0 ? payload.pow.durationMs : 0;
   const typingSpanMs = estimateTypingSpanMs(payload.kinematics);
-  const slackMs = 50;
+  const policyTimeline = getPolicy().timeline;
+  const slackMs = policyTimeline.slackMs;
   const reasons = [];
-  if (sessionAgeMs < 100 && totalInteractions > 50) reasons.push("burst_gt_50_under_100ms");
-  if (sessionAgeMs < 200 && totalInteractions >= 10) reasons.push("burst_gte_10_under_200ms");
-  if (sessionAgeMs < 250 && totalInteractions >= 20) reasons.push("burst_gte_20_under_250ms");
+  if (sessionAgeMs < 100 && totalInteractions > policyTimeline.burstUnder100MsGt) reasons.push("burst_gt_50_under_100ms");
+  if (sessionAgeMs < 200 && totalInteractions >= policyTimeline.burstUnder200MsGte) reasons.push("burst_gte_10_under_200ms");
+  if (sessionAgeMs < 250 && totalInteractions >= policyTimeline.burstUnder250MsGte) reasons.push("burst_gte_20_under_250ms");
   if (powDurationMs > sessionAgeMs + slackMs) reasons.push("pow_duration_exceeds_session_age");
   if (typingSpanMs > 0 && typingSpanMs > sessionAgeMs + slackMs) {
     reasons.push("typing_duration_exceeds_session_age");

@@ -162,9 +162,32 @@ source, archives, or images. Git archive and Docker exclusions are included;
 arbitrary ZIP tools do not honor them automatically.
 
 Update every verifier's trusted public key and purge old public-key caches when
-rotating. Existing archives, deployed instances, and external verifier trust
-stores cannot be revoked by editing this workspace. Previously issued tokens
-remain acceptable wherever the old public key is still trusted.
+rotating (`ATTESTATION_PREVIOUS_PUBKEY_PATH` accepts a transitional PEM/DER/JSON
+public key during zero-downtime key rotation). Existing archives, deployed instances,
+and external verifier trust stores cannot be revoked by editing this workspace.
+Previously issued tokens remain acceptable wherever the old public key is still trusted.
+
+## Private runtime configuration & public-repo hygiene
+
+When deploying from a public repository fork or upstream clone, avoid exposing static
+policy thresholds, glyph bitmaps, or PoW constants directly in source control:
+
+- **`ATTESTATION_POLICY_PATH`**: optional path to a private JSON file overriding scoring
+  weights (`weights`), `thresholds` (`passScore`, `visualStepUpScore`), `timeline` bounds,
+  and `monitor` thresholds (`repeatThreshold`, `minSubnets`, `windowMs`). Malformed files
+  fail closed at startup.
+- **`ATTESTATION_CAPTCHA_FONT_PATH`**: optional path to a private JSON object mapping all
+  `ALPHABET` characters (`ABCDEFGHJKLMNPQRSTUVWXYZ23456789`) to custom `5x7` or `NxM`
+  binary glyph matrices. Missing characters or malformed matrices fail closed at startup.
+- **`POW_DIFFICULTY` & `ATTESTATION_POW_DOMAIN`**: tune initial PoW work difficulty
+  (`12..24`, default `16`) and customize the scratchpad domain tag (`[A-Za-z0-9._-]{1,64}`,
+  default `cache64-v1`) across server verification, step-up challenges, and compiled client
+  bundles without editing tracked files.
+
+Never deploy or publish `sim/` or `audit_bypass.cjs` in production artifacts or public
+packages; `.gitignore`, `.dockerignore`, and `package.json` `"files"` exclude `*.policy.json`,
+`*.font.json`, `secrets/`, `certs/`, `sim/`, and test scripts from container builds and npm
+tarballs.
 
 ## Reverse proxies
 

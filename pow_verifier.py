@@ -14,8 +14,21 @@ import math
 import hashlib
 import hmac
 import os
+import re
 import time
 from typing import Optional
+
+DEFAULT_POW_DOMAIN = "cache64-v1"
+_POW_DOMAIN_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+
+
+def get_pow_domain(override: Optional[str] = None) -> str:
+    raw = os.environ.get("ATTESTATION_POW_DOMAIN", "") if override is None else override
+    if not raw:
+        return DEFAULT_POW_DOMAIN
+    if not isinstance(raw, str) or not _POW_DOMAIN_RE.fullmatch(raw):
+        raise ValueError("Invalid ATTESTATION_POW_DOMAIN: expected 1-64 chars matching [A-Za-z0-9._-]")
+    return raw
 
 
 # ---------------------------------------------------------------------------
@@ -64,6 +77,7 @@ def verify_pow(
     difficulty: int,
     issued_at: int,
     max_age_ms: int = 60_000,
+    domain: Optional[str] = None,
 ) -> dict:
     """
     Verify a Proof-of-Work solution.
@@ -130,7 +144,8 @@ def verify_pow(
         x = ((x ^ pad[(x ^ y) & 16383]) * 0x85ebca6b) & 0xffffffff
         x = ((x << 13) | (x >> 19)) & 0xffffffff
         y = ((y ^ x) * 0xc2b2ae35 + i) & 0xffffffff
-    message = (challenge + str(nonce) + f":cache64-v1:{x}:{y}").encode("utf-8")
+    active_domain = get_pow_domain(domain)
+    message = (challenge + str(nonce) + f":{active_domain}:{x}:{y}").encode("utf-8")
     digest = hashlib.sha256(message).digest()
     hash_hex = digest.hex()
 

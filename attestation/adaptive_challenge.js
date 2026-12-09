@@ -4,12 +4,13 @@ const { computeScore } = require("./scorer");
 const { issueToken } = require("./token");
 const { maskIP, getClientIP } = require("./ip_mask");
 const { extractHeaderProfile } = require("./header_check");
-const { generateChallenge, verifyPoW } = require("../pow_verifier");
+const { generateChallenge, verifyPoW, getPowDomain } = require("../pow_verifier");
 const { decryptTelemetry, deriveSessionKey, validateEnvelope } = require("../compiler/ecdh_session");
 const { generateVisual, answerHash } = require("./visual_captcha");
 const { validModalKinematics } = require("./modal_kinematics");
 const { emitSecurityWarning } = require("./security_log");
 const { TelemetryMonitor } = require("./telemetry_monitor");
+const { getPolicy } = require("./policy");
 
 function difficultyForScore(score) {
   if (score < 0.35) return 22;
@@ -34,7 +35,7 @@ function encryptRendering(instructions, session) {
 
 class AdaptiveChallenge {
   constructor(store, { secret = crypto.randomBytes(32), authorize = null, authBypass = null, allowInsecureDemo = false, visualFactory = generateVisual,
-    powFactory = difficulty => ({ ...generateChallenge(), difficulty }), logger = null, monitor = null } = {}) {
+    powFactory = difficulty => ({ ...generateChallenge(), difficulty, domain: getPowDomain() }), logger = null, monitor = null } = {}) {
     if ((process.env.NODE_ENV === "production" || process.env.NODE_ENV === "staging" || allowInsecureDemo !== true) &&
         typeof authorize !== "function" && typeof authBypass !== "function")
       throw new Error("Production requires a server-side authorization policy independent of client telemetry");
@@ -87,9 +88,10 @@ class AdaptiveChallenge {
       });
       result.score = Math.min(result.score, 0.65, Math.max(0, result.score - 0.25));
     }
-    if (result.score >= 0.70) return { status: "passed", ...(isDemo ? { demo: true } : {}), ...result, ...issueToken({ demo: isDemo, score: result.score, action, ipSubnet, origin, host }) };
+    const thresholds = getPolicy().thresholds;
+    if (result.score >= thresholds.passScore) return { status: "passed", ...(isDemo ? { demo: true } : {}), ...result, ...issueToken({ demo: isDemo, score: result.score, action, ipSubnet, origin, host }) };
     const challengeId = crypto.randomBytes(16).toString("hex");
-    const status = result.score < 0.35 ? "step_up_visual" : "step_up_pow";
+    const status = result.score < thresholds.visualStepUpScore ? "step_up_visual" : "step_up_pow";
     const pow = this.powFactory(reputationPenalty > 0 ? 22 : difficultyForScore(result.score));
     const expiresAt = Date.now() + 60_000;
     const claims = { sessionId: session.sessionId, challengeId, status, action, ipSubnet, origin, host,
@@ -122,7 +124,7 @@ class AdaptiveChallenge {
           !equal(Buffer.from(parts[1], "base64url"), crypto.createHmac("sha256", this.secret).update(parts[0]).digest()))
         throw new Error("invalid challenge signature");
       // Difficulty, timestamps, score and action always come from server state.
-      if (!verifyPoW({ ...claims.pow, nonce: data.powSolution?.nonce, maxAgeMs: 60_000 }).valid)
+      if (!verifyPoW({ ...claims.pow, domain: claims.pow?.domain || getPowDomain(), nonce: data.powSolution?.nonce, maxAgeMs: 60_000 }).valid)
         throw new Error("invalid challenge work");
       if (claims.status === "step_up_visual") {
         if (!validModalKinematics(data.modalKinematics)) throw new Error("invalid modal kinematics");
